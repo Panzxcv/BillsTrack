@@ -1,0 +1,6 @@
+{
+  "name": "บ้านพระพร RS — Condo Bill Tracker",
+  "description": "Shared condo rent and monthly utility bill tracker for roommates with Thai/English support, LINE summary export, and optional Firebase Firestore real-time sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
