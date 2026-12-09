@@ -193,7 +193,7 @@ export function RoommateManagerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="roommate-manager-title"
@@ -201,7 +201,7 @@ export function RoommateManagerModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-xl max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#131822] border border-white/[0.1] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-[calc(100vw-1.5rem)] sm:max-w-lg max-h-[82vh] sm:max-h-[88vh] flex flex-col rounded-2xl bg-[#131822] border border-white/[0.1] shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-start justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">

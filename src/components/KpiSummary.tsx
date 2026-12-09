@@ -28,47 +28,55 @@ export function KpiSummary({ summary, cumulativeSurplus, lang }: KpiSummaryProps
   return (
     <section
       aria-label="Monthly Financial Summary"
-      className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 sm:gap-4"
+      className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-4"
     >
       {/* 1. Total Monthly Expense */}
-      <div className="rounded-2xl bg-[#131822] border border-white/[0.08] p-4 sm:p-5 flex flex-col justify-between gap-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-zinc-400">{t.kpiExpenseTitle}</span>
-          <span className="text-xs text-zinc-500 font-mono-num">
+      <div className="rounded-2xl bg-[#131822] border border-white/[0.08] p-3.5 sm:p-4 flex flex-col justify-between gap-2 min-w-0">
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <span className="text-[11px] sm:text-xs font-medium text-zinc-400 truncate">
+            {t.kpiExpenseTitle}
+          </span>
+          <span className="text-[11px] sm:text-xs text-zinc-500 font-mono-num tabular-nums shrink-0">
             {summary.outgoingPaidCount}/4
           </span>
         </div>
-        <div>
-          <div className="text-2xl sm:text-[26px] font-semibold text-zinc-50 font-mono-num tracking-tight">
+        <div className="min-w-0">
+          <div className="text-lg sm:text-2xl font-semibold text-zinc-50 font-mono-num tabular-nums tracking-tight truncate">
             {formatBaht(summary.outgoingTotal)}
           </div>
-          <p className="mt-1.5 text-xs text-zinc-400">
+          <p className="mt-1 text-[11px] sm:text-xs text-zinc-400 truncate">
             {t.kpiExpenseSub(summary.outgoingPaidCount, 4)}
           </p>
         </div>
       </div>
 
       {/* 2. Collected vs. Pending */}
-      <div className="rounded-2xl bg-[#131822] border border-white/[0.08] p-4 sm:p-5 flex flex-col justify-between gap-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-zinc-400">{t.kpiCollectedTitle}</span>
-          <span className="text-xs font-mono-num text-emerald-400 font-medium">
+      <div className="rounded-2xl bg-[#131822] border border-white/[0.08] p-3.5 sm:p-4 flex flex-col justify-between gap-2 min-w-0">
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <span className="text-[11px] sm:text-xs font-medium text-zinc-400 truncate">
+            {t.kpiCollectedTitle}
+          </span>
+          <span className="text-[11px] sm:text-xs font-mono-num tabular-nums text-emerald-400 font-medium shrink-0">
             {summary.collectionPercent}%
           </span>
         </div>
 
-        <div className="space-y-2.5">
-          <div className="flex items-baseline justify-between gap-2">
-            <div>
-              <div className="text-[11px] text-zinc-500">{t.kpiCollectedLabel}</div>
-              <div className="text-xl sm:text-2xl font-semibold text-emerald-400 font-mono-num tracking-tight">
+        <div className="space-y-2 min-w-0">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 min-w-0">
+            <div className="min-w-0">
+              <div className="text-[10px] sm:text-[11px] text-zinc-500 truncate">
+                {t.kpiCollectedLabel}
+              </div>
+              <div className="text-base sm:text-xl font-semibold text-emerald-400 font-mono-num tabular-nums tracking-tight truncate">
                 {formatBaht(summary.totalCollected)}
               </div>
             </div>
-            <div className="text-right">
-              <div className="text-[11px] text-zinc-500">{t.kpiPendingLabel}</div>
+            <div className="text-right min-w-0 ml-auto">
+              <div className="text-[10px] sm:text-[11px] text-zinc-500 truncate">
+                {t.kpiPendingLabel}
+              </div>
               <div
-                className={`text-lg sm:text-xl font-semibold font-mono-num tracking-tight ${
+                className={`text-sm sm:text-lg font-semibold font-mono-num tabular-nums tracking-tight truncate ${
                   summary.totalPending > 0 ? 'text-amber-400' : 'text-zinc-500'
                 }`}
               >
@@ -88,11 +96,13 @@ export function KpiSummary({ summary, cumulativeSurplus, lang }: KpiSummaryProps
       </div>
 
       {/* 3. Monthly Surplus & Cumulative Pool */}
-      <div className="rounded-2xl bg-[#131822] border border-white/[0.08] p-4 sm:p-5 flex flex-col justify-between gap-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-zinc-400">{t.kpiSurplusTitle}</span>
+      <div className="col-span-2 sm:col-span-1 rounded-2xl bg-[#131822] border border-white/[0.08] p-3.5 sm:p-4 flex flex-col justify-between gap-2 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 min-w-0">
+          <span className="text-[11px] sm:text-xs font-medium text-zinc-400 truncate">
+            {t.kpiSurplusTitle}
+          </span>
           {summary.totalPending > 0 && (
-            <span className="text-[11px] text-zinc-500 font-mono-num">
+            <span className="text-[10px] sm:text-[11px] text-zinc-500 font-mono-num tabular-nums truncate">
               {t.kpiSurplusHint(
                 formatBaht(summary.projectedRoundingSurplus, { signed: true })
               )}
@@ -100,19 +110,23 @@ export function KpiSummary({ summary, cumulativeSurplus, lang }: KpiSummaryProps
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-3 pt-0.5">
-          <div>
-            <div className="text-[11px] text-zinc-500">{t.kpiSurplusThisMonth}</div>
+        <div className="grid grid-cols-2 gap-3 pt-0.5 min-w-0">
+          <div className="min-w-0">
+            <div className="text-[10px] sm:text-[11px] text-zinc-500 truncate">
+              {t.kpiSurplusThisMonth}
+            </div>
             <div
-              className={`text-xl sm:text-2xl font-semibold font-mono-num tracking-tight ${surplusColor}`}
+              className={`text-lg sm:text-xl font-semibold font-mono-num tabular-nums tracking-tight truncate ${surplusColor}`}
             >
               {formatBaht(summary.monthlySurplus, { signed: true })}
             </div>
           </div>
-          <div className="border-l border-white/[0.07] pl-3">
-            <div className="text-[11px] text-zinc-500">{t.kpiSurplusAllTime}</div>
+          <div className="border-l border-white/[0.07] pl-3 min-w-0">
+            <div className="text-[10px] sm:text-[11px] text-zinc-500 truncate">
+              {t.kpiSurplusAllTime}
+            </div>
             <div
-              className={`text-xl sm:text-2xl font-semibold font-mono-num tracking-tight ${cumulativeColor}`}
+              className={`text-lg sm:text-xl font-semibold font-mono-num tabular-nums tracking-tight truncate ${cumulativeColor}`}
             >
               {formatBaht(cumulativeSurplus, { signed: true })}
             </div>

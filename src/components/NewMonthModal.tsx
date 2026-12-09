@@ -17,6 +17,7 @@ import { calcDefaultUtilityShare } from '../utils/calculations';
 import {
   applyDueDateDefaultsToMonth,
   buildDateForMonth,
+  buildDateForNextMonth,
   formatShortDueDate,
 } from '../utils/dueDates';
 import { COPY, formatBaht } from '../utils/i18n';
@@ -167,7 +168,7 @@ export function NewMonthModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="new-month-title"
@@ -177,7 +178,7 @@ export function NewMonthModal({
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full sm:max-w-md max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#131822] border border-white/[0.1] shadow-2xl overflow-hidden"
+        className="w-full max-w-[calc(100vw-1.5rem)] sm:max-w-md max-h-[82vh] sm:max-h-[88vh] flex flex-col rounded-2xl bg-[#131822] border border-white/[0.1] shadow-2xl overflow-hidden"
       >
         <div className="px-6 pt-5 pb-4 border-b border-white/[0.08] flex items-start justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
@@ -316,11 +317,16 @@ export function NewMonthModal({
               {t.previewDueDates(
                 formatShortDueDate(
                   buildDateForMonth(labels.monthId, dueDateDefaults.roommateDay),
-                  lang
+                  lang,
+                  true
                 ),
                 formatShortDueDate(
-                  buildDateForMonth(labels.monthId, dueDateDefaults.outgoingDays.rent),
-                  lang
+                  buildDateForNextMonth(
+                    labels.monthId,
+                    dueDateDefaults.outgoingDays.rent
+                  ),
+                  lang,
+                  true
                 )
               )}
             </div>

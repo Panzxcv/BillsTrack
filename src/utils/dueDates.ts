@@ -14,7 +14,7 @@ import { BILL_KEYS, calcMemberSummary } from './calculations';
 export const DEFAULT_DUE_DATE_DEFAULTS: DueDateDefaults = {
   roommateDay: 28,
   outgoingDays: {
-    rent: 1,
+    rent: 5,
     water: 5,
     electricity: 5,
     internet: 5,
@@ -131,6 +131,27 @@ export function buildDateForMonth(monthId: string, dayOfMonth: number): string {
   return `${year}-${String(month).padStart(2, '0')}-${String(safeDay).padStart(2, '0')}`;
 }
 
+export function buildDateForNextMonth(monthId: string, dayOfMonth: number): string {
+  const [yStr, mStr] = monthId.split('-');
+  const year = Number(yStr) || new Date().getFullYear();
+  const month = Math.max(1, Math.min(12, Number(mStr) || 1));
+  const nextYear = month >= 12 ? year + 1 : year;
+  const nextMonth = month >= 12 ? 1 : month + 1;
+  const maxDaysInNextMonth = new Date(nextYear, nextMonth, 0).getDate();
+  const safeDay = Math.max(1, Math.min(maxDaysInNextMonth, Math.round(dayOfMonth)));
+  return `${nextYear}-${String(nextMonth).padStart(2, '0')}-${String(safeDay).padStart(2, '0')}`;
+}
+
+export function buildOutgoingFifthNextMonthDueDates(monthId: string): BillDueDates {
+  const targetDate = buildDateForNextMonth(monthId, 5);
+  return {
+    rent: targetDate,
+    water: targetDate,
+    electricity: targetDate,
+    internet: targetDate,
+  };
+}
+
 export function applyDueDateDefaultsToMonth(
   month: MonthRecord,
   defaults: DueDateDefaults,
@@ -142,19 +163,19 @@ export function applyDueDateDefaultsToMonth(
   const nextOutgoingDueDates: BillDueDates = {
     rent:
       overwrite || existingOutgoing?.rent === undefined
-        ? buildDateForMonth(month.monthId, defaults.outgoingDays.rent)
+        ? buildDateForNextMonth(month.monthId, defaults.outgoingDays.rent)
         : existingOutgoing.rent,
     water:
       overwrite || existingOutgoing?.water === undefined
-        ? buildDateForMonth(month.monthId, defaults.outgoingDays.water)
+        ? buildDateForNextMonth(month.monthId, defaults.outgoingDays.water)
         : existingOutgoing.water,
     electricity:
       overwrite || existingOutgoing?.electricity === undefined
-        ? buildDateForMonth(month.monthId, defaults.outgoingDays.electricity)
+        ? buildDateForNextMonth(month.monthId, defaults.outgoingDays.electricity)
         : existingOutgoing.electricity,
     internet:
       overwrite || existingOutgoing?.internet === undefined
-        ? buildDateForMonth(month.monthId, defaults.outgoingDays.internet)
+        ? buildDateForNextMonth(month.monthId, defaults.outgoingDays.internet)
         : existingOutgoing.internet,
   };
 

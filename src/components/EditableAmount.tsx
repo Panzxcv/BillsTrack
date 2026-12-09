@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushPendingMonthWrites } from '../services/storageSync';
 import { formatBaht } from '../utils/i18n';
 
 interface EditableAmountProps {
@@ -47,7 +48,7 @@ export function EditableAmount({
     setDraft(nextRaw);
     const nextNum = parseDraft(nextRaw, value);
     if (nextNum !== value) {
-      // Optimistically update UI state immediately; Firestore sync is debounced 300ms upstream
+      // Optimistically update UI state immediately; Firestore field patch is debounced 200ms upstream
       onChange(nextNum);
     }
   };
@@ -59,6 +60,8 @@ export function EditableAmount({
       onChange(clean);
     }
     setDraft(String(clean));
+    // Flush any queued debounced Firestore write immediately on blur / Enter
+    flushPendingMonthWrites();
   };
 
   const cancel = () => {

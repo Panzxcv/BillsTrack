@@ -171,28 +171,28 @@ export function NotificationPopover({
             onClose();
           }
         }}
-        className={`w-full text-left rounded-xl border border-l-4 ${leftBorderClass} ${rowBgClass} px-3 py-2.5 transition-colors cursor-pointer flex items-center justify-between gap-2.5`}
+        className={`w-full text-left rounded-xl border border-l-4 ${leftBorderClass} ${rowBgClass} px-3 py-2.5 transition-colors cursor-pointer flex items-center justify-between gap-2 min-w-0`}
       >
         {/* Left: Colored Avatar / Bill Category Icon + Title & Metadata */}
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           {roommateColor ? (
             <div
-              className={`w-8 h-8 rounded-lg border text-xs font-bold flex items-center justify-center shrink-0 ${roommateColor.avatarClass}`}
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-bold flex items-center justify-center shrink-0 ${roommateColor.avatarClass}`}
               aria-hidden="true"
             >
               {getRoommateInitial(title)}
             </div>
           ) : billStyle && item.billKey ? (
             <div
-              className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${billStyle.iconBoxClass}`}
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border flex items-center justify-center shrink-0 ${billStyle.iconBoxClass}`}
               aria-hidden="true"
             >
-              <BillCategoryIcon billKey={item.billKey} className="w-4 h-4" />
+              <BillCategoryIcon billKey={item.billKey} className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             </div>
           ) : null}
 
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
               <span
                 className={`text-xs font-semibold truncate ${
                   roommateColor ? roommateColor.textClass : 'text-zinc-100'
@@ -208,10 +208,10 @@ export function NotificationPopover({
               />
             </div>
 
-            <div className="text-[11px] text-zinc-400 flex items-center gap-1.5 flex-wrap">
-              <span>{monthLabel}</span>
+            <div className="text-[11px] text-zinc-400 flex items-center gap-1.5 flex-wrap min-w-0">
+              <span className="truncate">{monthLabel}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono-num">
+              <span className="font-mono-num tabular-nums whitespace-nowrap">
                 {formatShortDueDate(item.dueDate, lang, true)}
               </span>
             </div>
@@ -220,7 +220,7 @@ export function NotificationPopover({
 
         {/* Right: Urgency-Colored Amount + One-Click Mark Paid (Admin) */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className={`text-xs font-mono-num ${amountColorClass}`}>
+          <span className={`text-xs font-mono-num tabular-nums whitespace-nowrap ${amountColorClass}`}>
             {formatBaht(item.amount)}
           </span>
 
@@ -233,7 +233,7 @@ export function NotificationPopover({
               }}
               title={t.quickMarkPaid}
               aria-label={`${t.quickMarkPaid} — ${title} (${monthLabel})`}
-              className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-500/12 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition-colors cursor-pointer"
+              className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-500/12 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition-colors shrink-0 cursor-pointer"
             >
               <Check className="w-3.5 h-3.5" strokeWidth={2.75} />
             </button>
@@ -262,21 +262,27 @@ export function NotificationPopover({
   ).length;
 
   return (
-    <div
-      ref={panelRef}
-      role="dialog"
-      aria-label={t.remindersTitle}
-      className="fixed inset-x-3 top-16 sm:absolute sm:inset-auto sm:right-0 sm:top-full sm:mt-2 sm:w-[440px] z-50 rounded-2xl bg-[#131822] border border-white/[0.12] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
-    >
+    <>
+      <div
+        className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] sm:hidden"
+        aria-hidden="true"
+        onClick={onClose}
+      />
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-label={t.remindersTitle}
+        className="fixed inset-x-3 top-14 mx-auto w-auto max-w-[calc(100vw-1.5rem)] sm:absolute sm:inset-auto sm:right-0 sm:top-full sm:mt-2 sm:w-[440px] sm:max-w-lg z-50 rounded-2xl bg-[#131822] border border-white/[0.12] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+      >
       {/* Header */}
-      <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2">
+      <div className="px-3.5 sm:px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Bell className="w-4 h-4 text-emerald-400 shrink-0" />
-          <h3 className="font-display text-sm font-semibold text-zinc-50">
+          <h3 className="font-display text-sm font-semibold text-zinc-50 truncate">
             {t.remindersTitle}
           </h3>
           {reminders.length > 0 && (
-            <span className="text-[11px] font-mono-num text-zinc-400">
+            <span className="text-[11px] font-mono-num tabular-nums text-zinc-400 shrink-0">
               ({reminders.length})
             </span>
           )}
@@ -285,7 +291,7 @@ export function NotificationPopover({
           type="button"
           onClick={onClose}
           aria-label={t.close}
-          className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
+          className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] shrink-0 cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -434,13 +440,13 @@ export function NotificationPopover({
       </div>
 
       {/* Browser Notifications Opt-In Footer */}
-      <div className="px-4 py-3 bg-[#0B0E14]/90 border-t border-white/[0.08] space-y-2.5 shrink-0">
-        <div className="flex items-center justify-between gap-2">
+      <div className="px-3.5 sm:px-4 py-3 bg-[#0B0E14]/90 border-t border-white/[0.08] space-y-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             disabled={notificationPermission === 'unsupported'}
             onClick={onToggleBrowserReminders}
-            className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 ${
+            className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 min-w-0 max-w-full ${
               browserPrefs.enabled && notificationPermission === 'granted'
                 ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25'
                 : 'bg-[#19202D] border border-white/[0.1] text-zinc-100 hover:bg-[#222B3B]'
@@ -449,19 +455,19 @@ export function NotificationPopover({
             {browserPrefs.enabled && notificationPermission === 'granted' ? (
               <>
                 <BellRing className="w-3.5 h-3.5 shrink-0" />
-                <span>{t.browserRemindersEnabled}</span>
+                <span className="truncate">{t.browserRemindersEnabled}</span>
               </>
             ) : (
               <>
                 <BellOff className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
-                <span>{t.enableBrowserReminders}</span>
+                <span className="truncate">{t.enableBrowserReminders}</span>
               </>
             )}
           </button>
 
           {/* Lead Time Selector */}
           <div
-            className="inline-flex items-center p-0.5 rounded-lg bg-[#131822] border border-white/[0.08]"
+            className="inline-flex items-center p-0.5 rounded-lg bg-[#131822] border border-white/[0.08] shrink-0"
             role="group"
             aria-label={t.reminderLeadTimeLabel}
           >
@@ -470,7 +476,7 @@ export function NotificationPopover({
                 key={days}
                 type="button"
                 onClick={() => onChangeLeadDays(days)}
-                className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   browserPrefs.leadDays === days
                     ? 'bg-zinc-100 text-zinc-950'
                     : 'text-zinc-400 hover:text-zinc-100'
@@ -493,6 +499,7 @@ export function NotificationPopover({
           </p>
         )}
       </div>
-    </div>
+      </div>
+    </>
   );
 }

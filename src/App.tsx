@@ -3,15 +3,20 @@ import {
   AlertCircle,
   Calculator,
   CalendarPlus,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   ExternalLink,
+  LayoutDashboard,
   Lock,
+  Receipt,
   Users,
   X,
 } from 'lucide-react';
 import { DueAlertBanner } from './components/DueAlertBanner';
 import { Header } from './components/Header';
 import { KpiSummary } from './components/KpiSummary';
+import { MobileOverviewSummary } from './components/MobileOverviewSummary';
 import { MonthTabs } from './components/MonthTabs';
 import { NewMonthModal } from './components/NewMonthModal';
 import { OutgoingBillsCard } from './components/OutgoingBillsCard';
@@ -34,29 +39,31 @@ import {
   loadLocalMonths,
   loadLocalRoommates,
   loadNotifiedIdsForDate,
+  patchMonthFieldsDebounced,
+  patchMonthFieldsInFirebase,
   pushAllMonthsToFirebase,
+  registerOptimisticMonth,
   saveAdminEmailsToFirebase,
   saveAdminPin,
   saveBrowserReminderPrefs,
   saveDueDateDefaultsToFirebase,
-  saveFirebaseConfig,
   saveLanguage,
   saveLocalMonths,
   saveMonthToFirebase,
   saveMonthToFirebaseDebounced,
-  saveMonthWithBatchToFirebase,
   saveNotifiedIdsForDate,
   saveRoommatesToFirebase,
+  scheduleSaveLocalMonths,
   signInWithGooglePopup,
   signOutFromGoogle,
   sortMonthsAsc,
+  type MonthFieldPatch,
 } from './services/storageSync';
 import type {
   AuthUserProfile,
   BillKey,
   BrowserReminderPrefs,
   DueDateDefaults,
-  FirebaseConfigValues,
   Language,
   MonthRecord,
   ReminderItem,
@@ -76,6 +83,8 @@ import {
 import {
   applyDueDateDefaultsToMonth,
   buildDateForMonth,
+  buildDateForNextMonth,
+  buildOutgoingFifthNextMonthDueDates,
   collectReminders,
   downloadIcsReminder,
   formatShortDueDate,
@@ -117,6 +126,10 @@ export default function App() {
   >(() => getNotificationPermissionSafe());
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'overview' | 'roommates' | 'bills'>(
+    'overview'
+  );
+  const [compactRoommateItems, setCompactRoommateItems] = useState(true);
 
   // Firebase Auth & Admin Whitelist state
   const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
@@ -131,7 +144,6 @@ export default function App() {
     mode: 'local',
     source: 'none',
   });
-  const [firebaseTrigger, setFirebaseTrigger] = useState(0);
   const monthsRef = useRef(months);
   monthsRef.current = months;
 
@@ -139,10 +151,7 @@ export default function App() {
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [newMonthModalOpen, setNewMonthModalOpen] = useState(false);
   const [roommateManagerOpen, setRoommateManagerOpen] = useState(false);
-  const [settingsModal, setSettingsModal] = useState<{
-    open: boolean;
-    tab: 'firebase' | 'admin';
-  }>({ open: false, tab: 'firebase' });
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -235,7 +244,7 @@ export default function App() {
       active = false;
       if (unsubscribe) unsubscribe();
     };
-  }, [firebaseTrigger]);
+  }, []);
 
   // Auto-claim first Google account as Admin if no Admin Email has been configured yet
   useEffect(() => {
@@ -337,23 +346,29 @@ export default function App() {
     }
   }, [browserPrefs, notificationPermission, reminders, lang]);
 
-  // Helper to update React state & localStorage optimistically, then sync to Firebase (immediate, debounced, or batched)
+  // Helper to update React state & localStorage optimistically, then sync minimal field deltas to Firebase
   const commitMonthUpdate = useCallback(
     (
       updatedMonth: MonthRecord,
-      writeMode: 'immediate' | 'debounced' | 'batch' = 'immediate'
+      writeMode: 'immediate' | 'debounced' = 'immediate',
+      patches?: MonthFieldPatch[]
     ) => {
+      registerOptimisticMonth(updatedMonth);
       setMonths((prev) => {
         const next = sortMonthsAsc(
           prev.map((m) => (m.monthId === updatedMonth.monthId ? updatedMonth : m))
         );
-        saveLocalMonths(next);
+        scheduleSaveLocalMonths(next);
         return next;
       });
-      if (writeMode === 'debounced') {
-        saveMonthToFirebaseDebounced(updatedMonth, 300);
-      } else if (writeMode === 'batch') {
-        void saveMonthWithBatchToFirebase(updatedMonth);
+      if (patches && patches.length > 0) {
+        if (writeMode === 'debounced') {
+          patchMonthFieldsDebounced(updatedMonth.monthId, patches, updatedMonth, 200);
+        } else {
+          void patchMonthFieldsInFirebase(updatedMonth.monthId, patches, updatedMonth);
+        }
+      } else if (writeMode === 'debounced') {
+        saveMonthToFirebaseDebounced(updatedMonth, 200);
       } else {
         void saveMonthToFirebase(updatedMonth);
       }
@@ -442,6 +457,7 @@ export default function App() {
     const member = activeMonth.members[memberId];
     if (!member) return;
 
+    const nextPaid = !member.paid[billKey];
     const updated: MonthRecord = {
       ...activeMonth,
       members: {
@@ -450,12 +466,14 @@ export default function App() {
           ...member,
           paid: {
             ...member.paid,
-            [billKey]: !member.paid[billKey],
+            [billKey]: nextPaid,
           },
         },
       },
     };
-    commitMonthUpdate(updated);
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['members', memberId, 'paid', billKey], value: nextPaid },
+    ]);
   };
 
   const handleUpdateMemberAmount = (
@@ -477,7 +495,9 @@ export default function App() {
         },
       },
     };
-    commitMonthUpdate(updated, 'debounced');
+    commitMonthUpdate(updated, 'debounced', [
+      { path: ['members', memberId, field], value },
+    ]);
   };
 
   const handleMarkAllMemberPaid = (memberId: string, markPaid: boolean) => {
@@ -485,34 +505,41 @@ export default function App() {
     const member = activeMonth.members[memberId];
     if (!member) return;
 
+    const nextPaidFlags = {
+      rent: member.rent > 0 ? markPaid : false,
+      water: member.water > 0 ? markPaid : false,
+      electricity: member.electricity > 0 ? markPaid : false,
+      internet: member.internet > 0 ? markPaid : false,
+    };
+
     const updated: MonthRecord = {
       ...activeMonth,
       members: {
         ...activeMonth.members,
         [memberId]: {
           ...member,
-          paid: {
-            rent: member.rent > 0 ? markPaid : false,
-            water: member.water > 0 ? markPaid : false,
-            electricity: member.electricity > 0 ? markPaid : false,
-            internet: member.internet > 0 ? markPaid : false,
-          },
+          paid: nextPaidFlags,
         },
       },
     };
-    commitMonthUpdate(updated, 'batch');
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['members', memberId, 'paid'], value: nextPaidFlags },
+    ]);
   };
 
   const handleToggleOutgoingPaid = (billKey: BillKey) => {
     if (!isAdmin || !activeMonth) return;
+    const nextPaid = !activeMonth.outgoingPaid[billKey];
     const updated: MonthRecord = {
       ...activeMonth,
       outgoingPaid: {
         ...activeMonth.outgoingPaid,
-        [billKey]: !activeMonth.outgoingPaid[billKey],
+        [billKey]: nextPaid,
       },
     };
-    commitMonthUpdate(updated, 'immediate');
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['outgoingPaid', billKey], value: nextPaid },
+    ]);
   };
 
   const handleUpdateOutgoingAmount = (billKey: BillKey, amount: number) => {
@@ -526,19 +553,24 @@ export default function App() {
             rent: amount,
           },
         },
-        'debounced'
+        'debounced',
+        [{ path: ['outgoingActual', 'rent'], value: amount }]
       );
       return;
     }
 
     // Auto-split utilities using Math.ceil(actual / splittingCount)
-    const updated = applyAutoSplitUtility(
-      activeMonth,
-      billKey as UtilityBillKey,
-      amount,
-      roommates
-    );
-    commitMonthUpdate(updated, 'debounced');
+    const utilityKey = billKey as UtilityBillKey;
+    const updated = applyAutoSplitUtility(activeMonth, utilityKey, amount, roommates);
+    const patches: MonthFieldPatch[] = [
+      { path: ['outgoingActual', utilityKey], value: amount },
+    ];
+    for (const [mId, rec] of Object.entries(updated.members)) {
+      if (activeMonth.members[mId]?.[utilityKey] !== rec[utilityKey]) {
+        patches.push({ path: ['members', mId, utilityKey], value: rec[utilityKey] });
+      }
+    }
+    commitMonthUpdate(updated, 'debounced', patches);
   };
 
   const handleUpdateOutgoingDueDate = (billKey: BillKey, dueDate: string) => {
@@ -550,7 +582,9 @@ export default function App() {
         [billKey]: dueDate,
       },
     };
-    commitMonthUpdate(updated, 'immediate');
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['outgoingDueDates', billKey], value: dueDate },
+    ]);
   };
 
   const handleUpdateMemberDueDate = (memberId: string, dueDate: string) => {
@@ -567,7 +601,9 @@ export default function App() {
         },
       },
     };
-    commitMonthUpdate(updated, 'immediate');
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['members', memberId, 'dueDate'], value: dueDate },
+    ]);
   };
 
   const handleSaveDueDateDefaults = (nextDefaults: DueDateDefaults) => {
@@ -587,7 +623,16 @@ export default function App() {
     const updated = applyDueDateDefaultsToMonth(activeMonth, clean, {
       overwriteExisting: true,
     });
-    commitMonthUpdate(updated, 'batch');
+    const patches: MonthFieldPatch[] = [];
+    if (updated.outgoingDueDates) {
+      patches.push({ path: ['outgoingDueDates'], value: updated.outgoingDueDates });
+    }
+    for (const [mId, rec] of Object.entries(updated.members)) {
+      if (rec.dueDate !== undefined) {
+        patches.push({ path: ['members', mId, 'dueDate'], value: rec.dueDate });
+      }
+    }
+    commitMonthUpdate(updated, 'immediate', patches);
     notify(t.dueDefaultsAppliedCurrentToast(getMonthLabel(activeMonth, lang)));
   };
 
@@ -606,6 +651,40 @@ export default function App() {
     saveLocalMonths(updatedAll);
     void pushAllMonthsToFirebase(updatedAll);
     notify(t.dueDefaultsAppliedAllToast);
+  };
+
+  const handleSetAllOutgoingFifthNextMonth = (alsoUpdateDefaults = false) => {
+    if (!isAdmin || !activeMonth) return;
+
+    if (alsoUpdateDefaults) {
+      const nextDefaults = normalizeDueDateDefaults({
+        ...dueDateDefaults,
+        outgoingDays: {
+          rent: 5,
+          water: 5,
+          electricity: 5,
+          internet: 5,
+        },
+      });
+      setDueDateDefaults(nextDefaults);
+      void saveDueDateDefaultsToFirebase(nextDefaults);
+    }
+
+    const targetIso = buildDateForNextMonth(activeMonth.monthId, 5);
+    const nextOutgoingDueDates = buildOutgoingFifthNextMonthDueDates(activeMonth.monthId);
+    const updated: MonthRecord = {
+      ...activeMonth,
+      outgoingDueDates: nextOutgoingDueDates,
+    };
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['outgoingDueDates'], value: nextOutgoingDueDates },
+    ]);
+    notify(
+      t.setAllOutgoingFifthToast(
+        getMonthLabel(activeMonth, lang),
+        formatShortDueDate(targetIso, lang, true)
+      )
+    );
   };
 
   const handleToggleBrowserReminders = async () => {
@@ -671,7 +750,9 @@ export default function App() {
           [item.billKey]: true,
         },
       };
-      commitMonthUpdate(updated, 'immediate');
+      commitMonthUpdate(updated, 'immediate', [
+        { path: ['outgoingPaid', item.billKey], value: true },
+      ]);
       notify(t.quickMarkedPaidToast(title, mLabel));
       return;
     }
@@ -679,22 +760,25 @@ export default function App() {
     if (item.kind === 'roommate' && item.memberId) {
       const member = targetMonth.members[item.memberId];
       if (!member) return;
+      const nextPaidFlags = {
+        rent: member.rent > 0 ? true : false,
+        water: member.water > 0 ? true : false,
+        electricity: member.electricity > 0 ? true : false,
+        internet: member.internet > 0 ? true : false,
+      };
       const updated: MonthRecord = {
         ...targetMonth,
         members: {
           ...targetMonth.members,
           [item.memberId]: {
             ...member,
-            paid: {
-              rent: member.rent > 0 ? true : false,
-              water: member.water > 0 ? true : false,
-              electricity: member.electricity > 0 ? true : false,
-              internet: member.internet > 0 ? true : false,
-            },
+            paid: nextPaidFlags,
           },
         },
       };
-      commitMonthUpdate(updated, 'batch');
+      commitMonthUpdate(updated, 'immediate', [
+        { path: ['members', item.memberId, 'paid'], value: nextPaidFlags },
+      ]);
       notify(t.quickMarkedPaidToast(title, mLabel));
     }
   };
@@ -789,7 +873,9 @@ export default function App() {
   const handleAutoSplitAllUtilities = () => {
     if (!isAdmin || !activeMonth) return;
     const updated = recalculateAllUtilitiesForMonth(activeMonth, roommates);
-    commitMonthUpdate(updated, 'batch');
+    commitMonthUpdate(updated, 'immediate', [
+      { path: ['members'], value: updated.members },
+    ]);
     notify(t.autoSplitAll);
   };
 
@@ -958,18 +1044,6 @@ export default function App() {
     notify(t.monthDeletedToast(targetLabel));
   };
 
-  const handleSaveFirebaseConfig = (config: FirebaseConfigValues) => {
-    saveFirebaseConfig(config);
-    setFirebaseTrigger((n) => n + 1);
-    notify(t.firebaseSavedToast);
-  };
-
-  const handleDisconnectFirebase = () => {
-    saveFirebaseConfig(null);
-    setFirebaseTrigger((n) => n + 1);
-    notify(t.firebaseDisconnectedToast);
-  };
-
   const handlePushLocalToFirebase = async () => {
     const ok = await pushAllMonthsToFirebase(months);
     if (ok) {
@@ -987,6 +1061,16 @@ export default function App() {
     ? getOrderedMemberIds(activeMonth.members, roommates)
     : [];
 
+  const unpaidRoommateCount = useMemo(() => {
+    if (!activeMonth) return 0;
+    return orderedMemberIds.filter((id) => {
+      const rec = activeMonth.members[id];
+      if (!rec) return false;
+      const ms = calcMemberSummary(rec);
+      return ms.status !== 'paid' && ms.pending > 0;
+    }).length;
+  }, [activeMonth, orderedMemberIds]);
+
   return (
     <div className="min-h-screen bg-[#0B0E14] text-zinc-100 flex flex-col">
       {/* Top Header */}
@@ -1000,7 +1084,7 @@ export default function App() {
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleGoogleSignOut}
         onAdminButtonClick={handleAdminButtonClick}
-        onOpenSettings={(tab = 'firebase') => setSettingsModal({ open: true, tab })}
+        onOpenSettings={() => setSettingsModalOpen(true)}
         syncState={syncState}
         roommates={roommates}
         reminders={reminders}
@@ -1027,19 +1111,99 @@ export default function App() {
         onOpenNewMonth={() => setNewMonthModalOpen(true)}
       />
 
+      {/* Mobile & Tablet Segmented Sub-View Switcher (< lg) */}
+      {activeMonth && monthSummary && (
+        <div className="lg:hidden border-b border-white/[0.06] bg-[#0B0E14]">
+          <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2">
+            <div
+              role="tablist"
+              aria-label="Dashboard sections"
+              className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#131822] border border-white/[0.08]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileTab === 'overview'}
+                onClick={() => setMobileTab('overview')}
+                className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap min-w-0 cursor-pointer ${
+                  mobileTab === 'overview'
+                    ? 'bg-zinc-100 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <LayoutDashboard className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.tabOverview}</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileTab === 'roommates'}
+                onClick={() => setMobileTab('roommates')}
+                className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap min-w-0 cursor-pointer ${
+                  mobileTab === 'roommates'
+                    ? 'bg-zinc-100 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.tabRoommates}</span>
+                {unpaidRoommateCount > 0 && (
+                  <span
+                    className={`font-mono-num tabular-nums text-[10px] px-1.5 py-0.5 rounded-md leading-none shrink-0 ${
+                      mobileTab === 'roommates'
+                        ? 'bg-zinc-950/15 text-zinc-900'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {unpaidRoommateCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileTab === 'bills'}
+                onClick={() => setMobileTab('bills')}
+                className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap min-w-0 cursor-pointer ${
+                  mobileTab === 'bills'
+                    ? 'bg-zinc-100 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <Receipt className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.tabBills}</span>
+                <span
+                  className={`font-mono-num tabular-nums text-[10px] px-1.5 py-0.5 rounded-md leading-none shrink-0 ${
+                    mobileTab === 'bills'
+                      ? 'bg-zinc-950/15 text-zinc-900'
+                      : 'bg-white/[0.06] text-zinc-400'
+                  }`}
+                >
+                  {monthSummary.outgoingPaidCount}/4
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-6 space-y-6 pb-16">
-        {/* Dismissible Due Soon / Overdue Top Alert Banner */}
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-5 lg:py-6 space-y-4 sm:space-y-5 lg:space-y-6 pb-16">
+        {/* Dismissible Due Soon / Overdue Top Alert Banner (Overview on < lg, always on lg:) */}
         {!bannerDismissed && urgentReminderCount > 0 && (
-          <DueAlertBanner
-            lang={lang}
-            overdueCount={overdueReminders.length}
-            dueSoonCount={dueSoonReminders.length}
-            mostUrgentItem={overdueReminders[0] ?? dueSoonReminders[0] ?? null}
-            onViewReminders={() => setNotificationsOpen(true)}
-            onJumpToUrgentMonth={(monthId) => setSelectedMonthId(monthId)}
-            onDismiss={() => setBannerDismissed(true)}
-          />
+          <div className={mobileTab === 'overview' ? 'block' : 'hidden lg:block'}>
+            <DueAlertBanner
+              lang={lang}
+              overdueCount={overdueReminders.length}
+              dueSoonCount={dueSoonReminders.length}
+              mostUrgentItem={overdueReminders[0] ?? dueSoonReminders[0] ?? null}
+              onViewReminders={() => setNotificationsOpen(true)}
+              onJumpToUrgentMonth={(monthId) => setSelectedMonthId(monthId)}
+              onDismiss={() => setBannerDismissed(true)}
+            />
+          </div>
         )}
 
         {/* Actionable Firebase Google Sign-In Error Banner */}
@@ -1170,38 +1334,87 @@ export default function App() {
           </div>
         )}
 
-        {/* KPI Summary Cards */}
+        {/* KPI Summary Cards + Mobile Overview Quick Summary */}
         {monthSummary && (
-          <KpiSummary
-            summary={monthSummary}
-            cumulativeSurplus={cumulativeSurplus}
-            lang={lang}
-          />
+          <div
+            className={
+              mobileTab === 'overview'
+                ? 'space-y-4'
+                : 'hidden lg:block space-y-4'
+            }
+          >
+            <KpiSummary
+              summary={monthSummary}
+              cumulativeSurplus={cumulativeSurplus}
+              lang={lang}
+            />
+
+            {activeMonth && (
+              <MobileOverviewSummary
+                month={activeMonth}
+                orderedMemberIds={orderedMemberIds}
+                roommates={roommates}
+                lang={lang}
+                onJumpToRoommates={() => setMobileTab('roommates')}
+                onJumpToBills={() => setMobileTab('bills')}
+                onDownloadMonthIcs={handleDownloadMonthIcs}
+              />
+            )}
+          </div>
         )}
 
         {/* Primary Ledger Workspace: Roommate Collections + Outgoing Bills */}
         {activeMonth && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div
+            className={`grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start ${
+              mobileTab === 'overview' ? 'hidden lg:grid' : ''
+            }`}
+          >
             {/* Left / Main: Roommate Collection Cards */}
             <section
               aria-label={t.sectionCollections}
-              className="lg:col-span-8 space-y-3.5"
+              className={`lg:col-span-8 space-y-3 min-w-0 ${
+                mobileTab === 'roommates' ? 'block' : 'hidden lg:block'
+              }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-baseline gap-2">
-                  <h2 className="font-display text-base font-semibold text-zinc-100">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="flex items-baseline gap-2 min-w-0">
+                  <h2 className="font-display text-sm sm:text-base font-semibold text-zinc-100 truncate">
                     {t.sectionCollections}
                   </h2>
-                  <span className="text-xs text-zinc-500">
+                  <span className="text-xs text-zinc-500 whitespace-nowrap shrink-0">
                     · {getMonthLabel(activeMonth, lang)}
                   </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCompactRoommateItems((prev) => !prev)}
+                    aria-pressed={compactRoommateItems}
+                    className={`inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-[36px] px-2.5 sm:px-3 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      compactRoommateItems
+                        ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/20'
+                        : 'bg-[#131822] border-white/[0.09] text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18]'
+                    }`}
+                  >
+                    {compactRoommateItems ? (
+                      <>
+                        <ChevronsUpDown className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.expandItemsBtn}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronsDownUp className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.compactItemsBtn}</span>
+                      </>
+                    )}
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleDownloadMonthIcs}
-                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg bg-[#131822] border border-white/[0.09] text-xs font-medium text-zinc-200 hover:text-zinc-50 hover:border-white/[0.18] transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-[36px] px-2.5 sm:px-3 py-1 rounded-lg bg-[#131822] border border-white/[0.09] text-xs font-medium text-zinc-200 hover:text-zinc-50 hover:border-white/[0.18] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <CalendarPlus className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                     <span>{t.addMonthCalendarReminder}</span>
@@ -1212,18 +1425,18 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleAutoSplitAllUtilities}
-                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg bg-[#131822] border border-white/[0.09] text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18] transition-colors cursor-pointer whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-[36px] px-2.5 sm:px-3 py-1 rounded-lg bg-[#131822] border border-white/[0.09] text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        <Calculator className="w-3.5 h-3.5 text-emerald-400" />
+                        <Calculator className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                         <span>{t.autoSplitAll}</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setRoommateManagerOpen(true)}
-                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg bg-[#131822] border border-white/[0.09] text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18] transition-colors cursor-pointer whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-[36px] px-2.5 sm:px-3 py-1 rounded-lg bg-[#131822] border border-white/[0.09] text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        <Users className="w-3.5 h-3.5 text-sky-400" />
+                        <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                         <span>{t.editRoommates}</span>
                       </button>
                     </>
@@ -1231,7 +1444,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4">
                 {orderedMemberIds.map((memberId) => (
                   <RoommateCard
                     key={`${activeMonth.monthId}-${memberId}`}
@@ -1241,6 +1454,7 @@ export default function App() {
                     roommates={roommates}
                     lang={lang}
                     isAdmin={isAdmin}
+                    compactItems={compactRoommateItems}
                     canRemoveFromMonth={orderedMemberIds.length > 1}
                     onTogglePaid={handleToggleMemberPaid}
                     onUpdateAmount={handleUpdateMemberAmount}
@@ -1254,7 +1468,11 @@ export default function App() {
             </section>
 
             {/* Right / Secondary: Outgoing Bills Tracker */}
-            <aside className="lg:col-span-4 lg:sticky lg:top-20">
+            <aside
+              className={`lg:col-span-4 lg:sticky lg:top-20 min-w-0 ${
+                mobileTab === 'bills' ? 'block' : 'hidden lg:block'
+              }`}
+            >
               <OutgoingBillsCard
                 month={activeMonth}
                 roommates={roommates}
@@ -1264,6 +1482,9 @@ export default function App() {
                 onToggleOutgoingPaid={handleToggleOutgoingPaid}
                 onUpdateOutgoingAmount={handleUpdateOutgoingAmount}
                 onUpdateOutgoingDueDate={handleUpdateOutgoingDueDate}
+                onSetAllOutgoingFifthNextMonth={() =>
+                  handleSetAllOutgoingFifthNextMonth(false)
+                }
                 onDeleteMonth={handleDeleteCurrentMonth}
               />
             </aside>
@@ -1309,8 +1530,7 @@ export default function App() {
       />
 
       <SettingsModal
-        isOpen={settingsModal.open}
-        initialTab={settingsModal.tab}
+        isOpen={settingsModalOpen}
         lang={lang}
         isAdmin={isAdmin}
         currentPin={adminPin}
@@ -1324,15 +1544,16 @@ export default function App() {
         notificationPermission={notificationPermission}
         syncState={syncState}
         months={months}
-        onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
-        onSaveFirebaseConfig={handleSaveFirebaseConfig}
-        onDisconnectFirebase={handleDisconnectFirebase}
+        onClose={() => setSettingsModalOpen(false)}
         onPushLocalToFirebase={handlePushLocalToFirebase}
         onUpdatePin={handleUpdatePin}
         onSaveAdminEmails={handleSaveAdminEmails}
         onSaveDueDateDefaults={handleSaveDueDateDefaults}
         onApplyDueDefaultsCurrentMonth={handleApplyDueDefaultsCurrentMonth}
         onApplyDueDefaultsAllMonths={handleApplyDueDefaultsAllMonths}
+        onSetAllOutgoingFifthNextMonth={() =>
+          handleSetAllOutgoingFifthNextMonth(true)
+        }
         onToggleBrowserReminders={() => void handleToggleBrowserReminders()}
         onChangeLeadDays={handleChangeLeadDays}
         onOpenPinPrompt={() => setPinModalOpen(true)}

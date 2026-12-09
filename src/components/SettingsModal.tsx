@@ -13,17 +13,11 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import {
-  DEFAULT_FIREBASE_CONFIG,
-  getActiveFirebaseConfig,
-  parseAdminEmailsInput,
-  parseFirebaseConfigText,
-} from '../services/storageSync';
+import { parseAdminEmailsInput } from '../services/storageSync';
 import type {
   AuthUserProfile,
   BrowserReminderPrefs,
   DueDateDefaults,
-  FirebaseConfigValues,
   Language,
   MonthRecord,
   SyncState,
@@ -34,7 +28,6 @@ import { COPY } from '../utils/i18n';
 
 interface SettingsModalProps {
   isOpen: boolean;
-  initialTab: 'firebase' | 'admin';
   lang: Language;
   isAdmin: boolean;
   currentPin: string;
@@ -49,14 +42,13 @@ interface SettingsModalProps {
   syncState: SyncState;
   months: MonthRecord[];
   onClose: () => void;
-  onSaveFirebaseConfig: (config: FirebaseConfigValues) => void;
-  onDisconnectFirebase: () => void;
   onPushLocalToFirebase: () => Promise<void>;
   onUpdatePin: (newPin: string) => void;
   onSaveAdminEmails: (emails: string[]) => void;
   onSaveDueDateDefaults: (defaults: DueDateDefaults) => void;
   onApplyDueDefaultsCurrentMonth: (defaults: DueDateDefaults) => void;
   onApplyDueDefaultsAllMonths: (defaults: DueDateDefaults) => void;
+  onSetAllOutgoingFifthNextMonth: () => void;
   onToggleBrowserReminders: () => void;
   onChangeLeadDays: (days: 1 | 2 | 3) => void;
   onOpenPinPrompt: () => void;
@@ -64,18 +56,8 @@ interface SettingsModalProps {
   onNotify: (msg: string) => void;
 }
 
-const EMPTY_CONFIG: FirebaseConfigValues = {
-  apiKey: '',
-  authDomain: '',
-  projectId: '',
-  storageBucket: '',
-  messagingSenderId: '',
-  appId: '',
-};
-
 export function SettingsModal({
   isOpen,
-  initialTab,
   lang,
   isAdmin,
   currentPin,
@@ -90,14 +72,13 @@ export function SettingsModal({
   syncState,
   months,
   onClose,
-  onSaveFirebaseConfig,
-  onDisconnectFirebase,
   onPushLocalToFirebase,
   onUpdatePin,
   onSaveAdminEmails,
   onSaveDueDateDefaults,
   onApplyDueDefaultsCurrentMonth,
   onApplyDueDefaultsAllMonths,
+  onSetAllOutgoingFifthNextMonth,
   onToggleBrowserReminders,
   onChangeLeadDays,
   onOpenPinPrompt,
@@ -105,15 +86,6 @@ export function SettingsModal({
   onNotify,
 }: SettingsModalProps) {
   const t = COPY[lang];
-  const [tab, setTab] = useState<'firebase' | 'admin'>(initialTab);
-
-  // Firebase form state
-  const [pasteBox, setPasteBox] = useState('');
-  const [parseFeedback, setParseFeedback] = useState<{
-    type: 'ok' | 'err';
-    text: string;
-  } | null>(null);
-  const [fields, setFields] = useState<FirebaseConfigValues>(EMPTY_CONFIG);
   const [pushing, setPushing] = useState(false);
 
   // Admin Emails whitelist state
@@ -130,11 +102,6 @@ export function SettingsModal({
 
   useEffect(() => {
     if (isOpen) {
-      setTab(initialTab);
-      const { config } = getActiveFirebaseConfig();
-      setFields(config ?? DEFAULT_FIREBASE_CONFIG);
-      setPasteBox('');
-      setParseFeedback(null);
       setAdminEmailsText(adminEmails.join(', '));
       setAdminEmailsError('');
       setOldPinInput('');
@@ -145,47 +112,9 @@ export function SettingsModal({
         outgoingDays: { ...dueDateDefaults.outgoingDays },
       });
     }
-  }, [isOpen, initialTab, adminEmails, dueDateDefaults]);
+  }, [isOpen, adminEmails, dueDateDefaults]);
 
   if (!isOpen) return null;
-
-  const handleParsePaste = () => {
-    const parsed = parseFirebaseConfigText(pasteBox);
-    if (!parsed) {
-      setParseFeedback({ type: 'err', text: t.parseError });
-      return;
-    }
-    setFields(parsed);
-    setParseFeedback({ type: 'ok', text: t.parseSuccess });
-  };
-
-  const handleSaveFirebase = (e: React.FormEvent) => {
-    e.preventDefault();
-    let finalConfig = fields;
-
-    // If user pasted JSON directly and clicked Save without clicking Parse first
-    if ((!finalConfig.apiKey.trim() || !finalConfig.projectId.trim()) && pasteBox.trim()) {
-      const parsed = parseFirebaseConfigText(pasteBox);
-      if (parsed) {
-        finalConfig = parsed;
-        setFields(parsed);
-      }
-    }
-
-    if (!finalConfig.apiKey.trim() || !finalConfig.projectId.trim()) {
-      setParseFeedback({ type: 'err', text: t.parseError });
-      return;
-    }
-
-    onSaveFirebaseConfig({
-      apiKey: finalConfig.apiKey.trim(),
-      authDomain: finalConfig.authDomain.trim(),
-      projectId: finalConfig.projectId.trim(),
-      storageBucket: finalConfig.storageBucket.trim(),
-      messagingSenderId: finalConfig.messagingSenderId.trim(),
-      appId: finalConfig.appId.trim(),
-    });
-  };
 
   const handleAdminEmailsSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -230,11 +159,9 @@ export function SettingsModal({
     onNotify(t.exportJsonBtn);
   };
 
-  const isFirebaseActive = syncState.source !== 'none';
-
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-modal-title"
@@ -242,7 +169,7 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-lg max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#131822] border border-white/[0.1] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-[calc(100vw-1.5rem)] sm:max-w-lg max-h-[82vh] sm:max-h-[88vh] flex flex-col rounded-2xl bg-[#131822] border border-white/[0.1] shadow-2xl overflow-hidden">
         {/* Modal Header */}
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
           <h2 id="settings-modal-title" className="font-display text-base font-semibold text-zinc-50">
@@ -258,181 +185,56 @@ export function SettingsModal({
           </button>
         </div>
 
-        {/* Segmented Tabs */}
-        <div className="px-5 pt-3.5 shrink-0">
-          <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0B0E14] border border-white/[0.07]">
-            <button
-              type="button"
-              onClick={() => setTab('firebase')}
-              className={`h-9 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                tab === 'firebase'
-                  ? 'bg-[#19202D] text-zinc-50'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {t.tabFirebase}
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('admin')}
-              className={`h-9 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                tab === 'admin'
-                  ? 'bg-[#19202D] text-zinc-50'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {t.tabAdmin}
-            </button>
-          </div>
-        </div>
-
         {/* Scrollable Content */}
         <div className="px-5 py-4 overflow-y-auto space-y-5">
-          {tab === 'firebase' ? (
-            <form onSubmit={handleSaveFirebase} className="space-y-4">
-              {/* Current Sync Status */}
-              <div
-                className={`rounded-xl px-3.5 py-3 border text-xs flex items-start gap-2.5 ${
-                  syncState.mode === 'live'
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : syncState.mode === 'error'
-                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                    : 'bg-[#0B0E14] border-white/[0.08] text-zinc-300'
-                }`}
+          {/* Cloud Sync Status (config credentials hidden) */}
+          <div
+            className={`rounded-xl px-3.5 py-3 border text-xs flex flex-wrap items-center justify-between gap-2.5 ${
+              syncState.mode === 'live'
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : syncState.mode === 'error'
+                ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                : 'bg-[#0B0E14] border-white/[0.08] text-zinc-300'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {syncState.mode === 'live' ? (
+                <Cloud className="w-4 h-4 shrink-0" />
+              ) : syncState.mode === 'error' ? (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              ) : (
+                <CloudOff className="w-4 h-4 shrink-0 text-zinc-400" />
+              )}
+              <span className="font-medium truncate">
+                {syncState.mode === 'live'
+                  ? syncState.source === 'env'
+                    ? t.firebaseStatusEnv
+                    : t.firebaseStatusLive
+                  : syncState.mode === 'error'
+                  ? syncState.errorMessage || t.syncError
+                  : t.firebaseStatusLocal}
+              </span>
+            </div>
+
+            {isAdmin && syncState.mode === 'live' && (
+              <button
+                type="button"
+                disabled={pushing}
+                onClick={async () => {
+                  setPushing(true);
+                  await onPushLocalToFirebase();
+                  setPushing(false);
+                }}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#19202D] border border-white/[0.12] text-[11px] font-medium text-zinc-100 hover:bg-[#222B3B] transition-colors shrink-0 cursor-pointer disabled:opacity-50"
               >
-                {syncState.mode === 'live' ? (
-                  <Cloud className="w-4 h-4 shrink-0 mt-0.5" />
-                ) : syncState.mode === 'error' ? (
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                ) : (
-                  <CloudOff className="w-4 h-4 shrink-0 mt-0.5 text-zinc-400" />
-                )}
-                <div className="space-y-0.5">
-                  <div className="font-medium">
-                    {syncState.mode === 'live'
-                      ? syncState.source === 'env'
-                        ? t.firebaseStatusEnv
-                        : t.firebaseStatusLive
-                      : syncState.mode === 'error'
-                      ? syncState.errorMessage || t.syncError
-                      : t.firebaseStatusLocal}
-                  </div>
-                </div>
-              </div>
+                <UploadCloud className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.pushLocalToCloud}</span>
+              </button>
+            )}
+          </div>
 
-              <p className="text-xs text-zinc-400 leading-relaxed">{t.firebaseDesc}</p>
-
-              {/* Paste Box */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-zinc-300">
-                    {t.firebasePasteLabel}
-                  </label>
-                  {pasteBox.trim() && (
-                    <button
-                      type="button"
-                      onClick={handleParsePaste}
-                      className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                    >
-                      {t.parseAndFill}
-                    </button>
-                  )}
-                </div>
-                <textarea
-                  rows={4}
-                  value={pasteBox}
-                  onChange={(e) => {
-                    setPasteBox(e.target.value);
-                    setParseFeedback(null);
-                  }}
-                  placeholder={t.firebasePastePlaceholder}
-                  className="w-full rounded-xl bg-[#0B0E14] border border-white/[0.1] p-3 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
-                />
-                {parseFeedback && (
-                  <p
-                    className={`text-xs font-medium ${
-                      parseFeedback.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'
-                    }`}
-                  >
-                    {parseFeedback.text}
-                  </p>
-                )}
-              </div>
-
-              {/* Individual Key Inputs */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {(
-                  [
-                    'apiKey',
-                    'authDomain',
-                    'projectId',
-                    'storageBucket',
-                    'messagingSenderId',
-                    'appId',
-                  ] as const
-                ).map((fieldKey) => (
-                  <div key={fieldKey}>
-                    <label className="block text-[11px] font-mono text-zinc-400 mb-1">
-                      {fieldKey}
-                      {(fieldKey === 'apiKey' || fieldKey === 'projectId') && (
-                        <span className="text-emerald-400 ml-0.5">*</span>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      value={fields[fieldKey]}
-                      onChange={(e) =>
-                        setFields((prev) => ({ ...prev, [fieldKey]: e.target.value }))
-                      }
-                      className="w-full h-10 rounded-lg bg-[#0B0E14] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-emerald-500/60"
-                    />
-                  </div>
-                ))}
-              </div>
-
-              {/* Action Buttons */}
-              <div className="flex flex-col gap-2 pt-1">
-                <button
-                  type="submit"
-                  className="w-full h-11 rounded-xl bg-emerald-500 text-zinc-950 text-sm font-semibold hover:bg-emerald-400 transition-colors cursor-pointer"
-                >
-                  {t.saveConnectFirebase}
-                </button>
-
-                <div className="flex items-center gap-2">
-                  {syncState.mode === 'live' && (
-                    <button
-                      type="button"
-                      disabled={pushing}
-                      onClick={async () => {
-                        setPushing(true);
-                        await onPushLocalToFirebase();
-                        setPushing(false);
-                      }}
-                      className="flex-1 h-10 rounded-xl bg-[#19202D] border border-white/[0.1] text-xs font-medium text-zinc-200 hover:bg-[#222B3B] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <UploadCloud className="w-3.5 h-3.5" />
-                      <span>{t.pushLocalToCloud}</span>
-                    </button>
-                  )}
-
-                  {isFirebaseActive && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDisconnectFirebase();
-                      }}
-                      className="flex-1 h-10 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer"
-                    >
-                      {t.disconnectFirebase}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </form>
-          ) : (
-            <div className="space-y-5">
-              {/* Roommate Management Shortcut */}
+          <div className="space-y-5">
+            {/* Roommate Management Shortcut */}
               <div className="rounded-xl bg-[#0B0E14] border border-white/[0.07] p-4 space-y-3">
                 <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                   <Users className="w-4 h-4 text-emerald-400" />
@@ -632,9 +434,30 @@ export function SettingsModal({
                       />
                     </div>
 
-                    <div className="space-y-1.5">
-                      <div className="text-xs text-zinc-400">
-                        {t.outgoingDefaultDaysLabel}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs text-zinc-400">
+                          {t.outgoingDefaultDaysLabel}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDraftDefaults((prev) => ({
+                              ...prev,
+                              outgoingDays: {
+                                rent: 5,
+                                water: 5,
+                                electricity: 5,
+                                internet: 5,
+                              },
+                            }));
+                            onSetAllOutgoingFifthNextMonth();
+                          }}
+                          className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-emerald-500/12 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20 transition-colors cursor-pointer"
+                        >
+                          <CalendarClock className="w-3 h-3 shrink-0" />
+                          <span>{t.setAllOutgoingFifthNextMonth}</span>
+                        </button>
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         {BILL_KEYS.map((billKey) => (
@@ -654,7 +477,7 @@ export function SettingsModal({
                                     ...prev.outgoingDays,
                                     [billKey]: clampDayOfMonth(
                                       Number(e.target.value),
-                                      billKey === 'rent' ? 1 : 5
+                                      5
                                     ),
                                   },
                                 }))
@@ -777,7 +600,6 @@ export function SettingsModal({
                 </button>
               </div>
             </div>
-          )}
         </div>
       </div>
     </div>

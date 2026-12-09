@@ -4,7 +4,6 @@ import {
   browserPopupRedirectResolver,
   browserSessionPersistence,
   getAuth,
-  getRedirectResult,
   GoogleAuthProvider,
   initializeAuth,
   inMemoryPersistence,
@@ -17,12 +16,14 @@ import {
   collection,
   deleteDoc,
   doc,
+  FieldPath,
   getFirestore,
   initializeFirestore,
   onSnapshot,
   persistentLocalCache,
   persistentMultipleTabManager,
   setDoc,
+  updateDoc,
   writeBatch,
   type Firestore,
   type Unsubscribe,
@@ -77,6 +78,14 @@ export const DEFAULT_FIREBASE_CONFIG: FirebaseConfigValues = {
 export const DEFAULT_ADMIN_PIN = '1234';
 const FIREBASE_APP_NAME = 'bp-rs-tracker-app';
 
+let cachedCoreMonthIds: string[] | null = null;
+function getCoreMonthIds(): string[] {
+  if (!cachedCoreMonthIds) {
+    cachedCoreMonthIds = cloneSeedMonths().map((m) => m.monthId);
+  }
+  return cachedCoreMonthIds;
+}
+
 export function mergeWithCoreMonths(months: MonthRecord[]): {
   merged: MonthRecord[];
   missingCoreMonths: MonthRecord[];
@@ -86,11 +95,23 @@ export function mergeWithCoreMonths(months: MonthRecord[]): {
     byId.set(m.monthId, m);
   }
 
+  // Fast-path: check if every core month ID already exists before cloning seed data
+  const coreIds = getCoreMonthIds();
+  let hasMissing = false;
+  for (const id of coreIds) {
+    if (!byId.has(id)) {
+      hasMissing = true;
+      break;
+    }
+  }
+
   const missingCoreMonths: MonthRecord[] = [];
-  for (const coreMonth of cloneSeedMonths()) {
-    if (!byId.has(coreMonth.monthId)) {
-      byId.set(coreMonth.monthId, coreMonth);
-      missingCoreMonths.push(coreMonth);
+  if (hasMissing) {
+    for (const coreMonth of cloneSeedMonths()) {
+      if (!byId.has(coreMonth.monthId)) {
+        byId.set(coreMonth.monthId, coreMonth);
+        missingCoreMonths.push(coreMonth);
+      }
     }
   }
 
@@ -199,11 +220,54 @@ export function loadLocalMonths(): MonthRecord[] {
   return seeded;
 }
 
+let scheduledLocalMonths: MonthRecord[] | null = null;
+let localMonthsSaveTimer: number | null = null;
+
 export function saveLocalMonths(months: MonthRecord[]): void {
+  if (localMonthsSaveTimer !== null) {
+    window.clearTimeout(localMonthsSaveTimer);
+    localMonthsSaveTimer = null;
+  }
+  scheduledLocalMonths = null;
   try {
     localStorage.setItem(LS_KEYS.MONTHS, JSON.stringify(sortMonthsAsc(months)));
   } catch {
     // Ignore quota errors gracefully
+  }
+}
+
+export function scheduleSaveLocalMonths(months: MonthRecord[], delayMs = 150): void {
+  scheduledLocalMonths = months;
+  if (localMonthsSaveTimer !== null) {
+    window.clearTimeout(localMonthsSaveTimer);
+  }
+  localMonthsSaveTimer = window.setTimeout(() => {
+    localMonthsSaveTimer = null;
+    if (scheduledLocalMonths) {
+      const toWrite = scheduledLocalMonths;
+      scheduledLocalMonths = null;
+      try {
+        localStorage.setItem(LS_KEYS.MONTHS, JSON.stringify(sortMonthsAsc(toWrite)));
+      } catch {
+        // Ignore quota errors gracefully
+      }
+    }
+  }, delayMs);
+}
+
+export function flushScheduledLocalSave(): void {
+  if (localMonthsSaveTimer !== null) {
+    window.clearTimeout(localMonthsSaveTimer);
+    localMonthsSaveTimer = null;
+  }
+  if (scheduledLocalMonths) {
+    const toWrite = scheduledLocalMonths;
+    scheduledLocalMonths = null;
+    try {
+      localStorage.setItem(LS_KEYS.MONTHS, JSON.stringify(sortMonthsAsc(toWrite)));
+    } catch {
+      // Ignore quota errors gracefully
+    }
   }
 }
 
@@ -376,24 +440,28 @@ export function saveLocalRoommates(roommates: RoommateProfile[]): void {
   }
 }
 
+let cachedDueDateDefaults: DueDateDefaults | null = null;
+
 export function loadLocalDueDateDefaults(): DueDateDefaults {
+  if (cachedDueDateDefaults) return cachedDueDateDefaults;
   try {
     const raw = localStorage.getItem(LS_KEYS.DUE_DATE_DEFAULTS);
     if (raw) {
-      return normalizeDueDateDefaults(JSON.parse(raw));
+      cachedDueDateDefaults = normalizeDueDateDefaults(JSON.parse(raw));
+      return cachedDueDateDefaults;
     }
   } catch {
     // Ignore
   }
-  return normalizeDueDateDefaults(null);
+  cachedDueDateDefaults = normalizeDueDateDefaults(null);
+  return cachedDueDateDefaults;
 }
 
 export function saveLocalDueDateDefaults(defaults: DueDateDefaults): void {
+  const normalized = normalizeDueDateDefaults(defaults);
+  cachedDueDateDefaults = normalized;
   try {
-    localStorage.setItem(
-      LS_KEYS.DUE_DATE_DEFAULTS,
-      JSON.stringify(normalizeDueDateDefaults(defaults))
-    );
+    localStorage.setItem(LS_KEYS.DUE_DATE_DEFAULTS, JSON.stringify(normalized));
   } catch {
     // Ignore
   }
@@ -586,6 +654,9 @@ let activeApp: FirebaseApp | null = null;
 let activeDb: Firestore | null = null;
 let activeAuth: Auth | null = null;
 let activeConfigKey: string | null = null;
+let activeInitPromise: Promise<{ app: FirebaseApp; db: Firestore; auth: Auth | null }> | null =
+  null;
+let activeInitKey: string | null = null;
 let connectSeq = 0;
 
 function getConfigKey(config: FirebaseConfigValues): string {
@@ -629,6 +700,7 @@ function initSafeFirestore(app: FirebaseApp): Firestore {
       localCache: persistentLocalCache({
         tabManager: persistentMultipleTabManager(),
       }),
+      ignoreUndefinedProperties: true,
     });
   } catch {
     return getFirestore(app);
@@ -648,30 +720,64 @@ async function ensureFirebaseApp(config: FirebaseConfigValues): Promise<{
     return { app: activeApp, db: activeDb, auth: activeAuth };
   }
 
-  await disconnectFirebaseClient();
+  // Reuse any in-flight warm-up promise for the exact same config
+  if (activeInitPromise && activeInitKey === nextKey) {
+    return activeInitPromise;
+  }
 
-  const authDomain = config.authDomain?.trim() || `${config.projectId}.firebaseapp.com`;
-  const app = initializeApp(
-    {
-      apiKey: config.apiKey,
-      authDomain,
-      projectId: config.projectId,
-      storageBucket: config.storageBucket || undefined,
-      messagingSenderId: config.messagingSenderId || undefined,
-      appId: config.appId || undefined,
-    },
-    FIREBASE_APP_NAME
-  );
+  const initWork = (async () => {
+    const existingApp =
+      activeApp || getApps().find((a) => a.name === FIREBASE_APP_NAME) || null;
+    if (existingApp) {
+      await disconnectFirebaseClient();
+    }
 
-  const db = initSafeFirestore(app);
-  const auth = initSafeAuth(app);
+    const authDomain = config.authDomain?.trim() || `${config.projectId}.firebaseapp.com`;
+    const app = initializeApp(
+      {
+        apiKey: config.apiKey,
+        authDomain,
+        projectId: config.projectId,
+        storageBucket: config.storageBucket || undefined,
+        messagingSenderId: config.messagingSenderId || undefined,
+        appId: config.appId || undefined,
+      },
+      FIREBASE_APP_NAME
+    );
 
-  activeApp = app;
-  activeDb = db;
-  activeAuth = auth;
-  activeConfigKey = nextKey;
+    // Initialize Firestore first so IndexedDB cache & network stream start immediately
+    const db = initSafeFirestore(app);
+    const auth = initSafeAuth(app);
 
-  return { app, db, auth };
+    activeApp = app;
+    activeDb = db;
+    activeAuth = auth;
+    activeConfigKey = nextKey;
+
+    return { app, db, auth };
+  })();
+
+  activeInitPromise = initWork;
+  activeInitKey = nextKey;
+
+  try {
+    return await initWork;
+  } finally {
+    if (activeInitPromise === initWork) {
+      activeInitPromise = null;
+      activeInitKey = null;
+    }
+  }
+}
+
+/**
+ * Eagerly starts Firebase App + Firestore IndexedDB cache initialization at boot
+ * so it overlaps with React's initial render instead of waiting for useEffect.
+ */
+export function warmUpFirebase(): void {
+  const { config, source } = getActiveFirebaseConfig();
+  if (!config || source === 'none') return;
+  void ensureFirebaseApp(config).catch(() => null);
 }
 
 export async function disconnectFirebaseClient(): Promise<void> {
@@ -679,6 +785,8 @@ export async function disconnectFirebaseClient(): Promise<void> {
   activeDb = null;
   activeAuth = null;
   activeConfigKey = null;
+  activeInitPromise = null;
+  activeInitKey = null;
   if (activeApp) {
     try {
       await deleteApp(activeApp);
@@ -695,6 +803,54 @@ export async function disconnectFirebaseClient(): Promise<void> {
       // Ignore
     }
   }
+}
+
+// Track optimistic local state & in-flight writes per month so own-write echoes don't trigger redundant full rebuilds
+const optimisticMonthSignatures = new Map<string, string>();
+const inFlightWriteCountByMonth = new Map<string, number>();
+
+function monthSignature(month: MonthRecord): string {
+  return JSON.stringify(month);
+}
+
+export function registerOptimisticMonth(month: MonthRecord): void {
+  optimisticMonthSignatures.set(month.monthId, monthSignature(month));
+}
+
+function beginMonthWrite(monthId: string): void {
+  inFlightWriteCountByMonth.set(
+    monthId,
+    (inFlightWriteCountByMonth.get(monthId) ?? 0) + 1
+  );
+}
+
+function endMonthWrite(monthId: string): void {
+  const prev = inFlightWriteCountByMonth.get(monthId) ?? 0;
+  if (prev <= 1) {
+    inFlightWriteCountByMonth.delete(monthId);
+  } else {
+    inFlightWriteCountByMonth.set(monthId, prev - 1);
+  }
+}
+
+function parseMonthDoc(docId: string, data: Partial<MonthRecord>): MonthRecord | null {
+  if (!data || !data.outgoingActual || !data.members) return null;
+  const monthId = data.monthId || docId;
+  const base: MonthRecord = {
+    monthId,
+    labelTH: data.labelTH || docId,
+    labelEN: data.labelEN || docId,
+    outgoingActual: data.outgoingActual,
+    outgoingPaid: data.outgoingPaid || {
+      rent: false,
+      water: false,
+      electricity: false,
+      internet: false,
+    },
+    ...(data.outgoingDueDates ? { outgoingDueDates: { ...data.outgoingDueDates } } : {}),
+    members: data.members,
+  };
+  return base;
 }
 
 export async function connectFirebaseAndSubscribe(
@@ -715,44 +871,253 @@ export async function connectFirebaseAndSubscribe(
     const { db, auth } = await ensureFirebaseApp(config);
     if (mySeq !== connectSeq) return null;
 
-    // Safely subscribe to Firebase Auth state
-    let unsubAuth: Unsubscribe | null = null;
-    if (auth) {
-      try {
-        // Resolve any pending redirect result without blocking
-        void getRedirectResult(auth, browserPopupRedirectResolver).catch(() => null);
-
-        unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
-          if (firebaseUser && firebaseUser.email) {
-            onAuthUserChange({
-              uid: firebaseUser.uid,
-              email: firebaseUser.email.toLowerCase(),
-              displayName:
-                firebaseUser.displayName || firebaseUser.email.split('@')[0] || 'User',
-              photoURL: sanitizePhotoUrl(firebaseUser.photoURL),
-            });
-          } else {
-            onAuthUserChange(null);
-          }
-        });
-      } catch {
-        onAuthUserChange(null);
+    let markedLive = false;
+    const markLiveOnce = () => {
+      if (!markedLive) {
+        markedLive = true;
+        onSyncStateChange({ mode: 'live', source });
       }
-    } else {
-      onAuthUserChange(null);
+    };
+
+    // 1. Attach Firestore months listener FIRST so it opens the sync stream immediately
+    const monthsCol = collection(db, 'months');
+    let hasAttemptedInitialSeed = false;
+    let hasReceivedInitialMonths = false;
+    let hasVerifiedServerCoreMonths = false;
+    const monthsById = new Map<string, MonthRecord>();
+    const emittedSignatureById = new Map<string, string>();
+    const seedById = new Map<string, MonthRecord>();
+    for (const m of localMonthsFallback) {
+      monthsById.set(m.monthId, m);
+      emittedSignatureById.set(m.monthId, monthSignature(m));
     }
 
-    // Subscribe to settings/config for Authorized Admin Email(s), Roommates Roster & Due Date Defaults
+    const getSeedMonthById = (id: string): MonthRecord | undefined => {
+      if (seedById.size === 0) {
+        for (const sm of cloneSeedMonths()) {
+          seedById.set(sm.monthId, sm);
+        }
+      }
+      return seedById.get(id);
+    };
+
+    const unsubMonths = onSnapshot(
+      monthsCol,
+      (snapshot) => {
+        markLiveOnce();
+
+        if (snapshot.empty) {
+          // Wait for server confirmation before seeding so cold IndexedDB cache never overwrites cloud data
+          if (!snapshot.metadata.fromCache && !hasAttemptedInitialSeed) {
+            hasAttemptedInitialSeed = true;
+            hasVerifiedServerCoreMonths = true;
+            const { merged } = mergeWithCoreMonths(localMonthsFallback);
+            const { updated } = ensureMonthDueDates(merged, loadLocalDueDateDefaults());
+            void pushAllMonthsToFirebase(updated);
+          }
+          return;
+        }
+
+        const defaults = loadLocalDueDateDefaults();
+        const isInitial = !hasReceivedInitialMonths;
+        let didAnyMonthChange = false;
+        const shouldVerifyServerCore =
+          !snapshot.metadata.fromCache && !hasVerifiedServerCoreMonths;
+        const presentDocIds =
+          isInitial || shouldVerifyServerCore
+            ? new Set<string>(snapshot.docs.map((d) => d.id))
+            : null;
+
+        const changes = isInitial ? null : snapshot.docChanges();
+        const docsToProcess = isInitial
+          ? snapshot.docs.map((docSnap) => ({ type: 'added' as const, doc: docSnap }))
+          : (changes ?? []).map((change) => ({ type: change.type, doc: change.doc }));
+
+        for (const entry of docsToProcess) {
+          const docSnap = entry.doc;
+          const rawData = docSnap.data() as Partial<MonthRecord>;
+          const monthId = rawData?.monthId || docSnap.id;
+
+          if (entry.type === 'removed') {
+            if (!isCoreMonthId(monthId) && monthsById.has(monthId)) {
+              monthsById.delete(monthId);
+              emittedSignatureById.delete(monthId);
+              optimisticMonthSignatures.delete(monthId);
+              didAnyMonthChange = true;
+            }
+            continue;
+          }
+
+          if (presentDocIds) {
+            presentDocIds.add(monthId);
+          }
+
+          // Preserve optimistic local state if a debounced patch is queued for this month
+          const pendingPatch = pendingDebouncedPatches.get(monthId);
+          if (pendingPatch) {
+            const pendingSig = monthSignature(pendingPatch.fallbackMonth);
+            monthsById.set(monthId, pendingPatch.fallbackMonth);
+            emittedSignatureById.set(monthId, pendingSig);
+            continue;
+          }
+
+          const parsed = parseMonthDoc(docSnap.id, rawData);
+          if (!parsed) continue;
+
+          const missingDue =
+            !parsed.outgoingDueDates ||
+            parsed.outgoingDueDates.rent === undefined ||
+            parsed.outgoingDueDates.water === undefined ||
+            parsed.outgoingDueDates.electricity === undefined ||
+            parsed.outgoingDueDates.internet === undefined ||
+            Object.values(parsed.members).some((mem) => mem.dueDate === undefined);
+
+          const normalized = missingDue
+            ? applyDueDateDefaultsToMonth(parsed, defaults, { overwriteExisting: false })
+            : parsed;
+
+          const sig = monthSignature(normalized);
+
+          // If this is our own local write echo matching optimistic state, update internal map silently without re-rendering React
+          if (
+            !isInitial &&
+            (snapshot.metadata.hasPendingWrites ||
+              (inFlightWriteCountByMonth.get(monthId) ?? 0) > 0) &&
+            optimisticMonthSignatures.get(monthId) === sig
+          ) {
+            monthsById.set(monthId, normalized);
+            emittedSignatureById.set(monthId, sig);
+            continue;
+          }
+
+          if (emittedSignatureById.get(monthId) !== sig) {
+            monthsById.set(monthId, normalized);
+            emittedSignatureById.set(monthId, sig);
+            didAnyMonthChange = true;
+          }
+        }
+
+        // On initial snapshot, prune stale local-only docs that no longer exist in Firestore (except core months)
+        if (isInitial && presentDocIds) {
+          for (const existingId of Array.from(monthsById.keys())) {
+            if (!presentDocIds.has(existingId) && !isCoreMonthId(existingId)) {
+              monthsById.delete(existingId);
+              emittedSignatureById.delete(existingId);
+              didAnyMonthChange = true;
+            }
+          }
+        }
+
+        // Ensure core months (Feb-Nov) always exist without cloning unless missing
+        const missingCoreMonths: MonthRecord[] = [];
+        for (const coreId of getCoreMonthIds()) {
+          const missingLocally = !monthsById.has(coreId);
+          const missingOnServer = shouldVerifyServerCore && presentDocIds && !presentDocIds.has(coreId);
+          if (missingLocally || missingOnServer) {
+            const existing = monthsById.get(coreId);
+            const coreRec = existing ?? getSeedMonthById(coreId);
+            if (coreRec) {
+              const withDue = applyDueDateDefaultsToMonth(coreRec, defaults, {
+                overwriteExisting: false,
+              });
+              const sig = monthSignature(withDue);
+              if (emittedSignatureById.get(coreId) !== sig) {
+                monthsById.set(coreId, withDue);
+                emittedSignatureById.set(coreId, sig);
+                didAnyMonthChange = true;
+              }
+              if (missingOnServer) {
+                missingCoreMonths.push(withDue);
+              }
+            }
+          }
+        }
+
+        hasReceivedInitialMonths = true;
+
+        // One-time cloud rent normalization (only runs if migration flag not yet set)
+        const needsCloudRentMigration = !hasMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
+        let rentChangedMonths: MonthRecord[] = [];
+        if (needsCloudRentMigration) {
+          for (const [id, m] of monthsById.entries()) {
+            if (m.outgoingActual.rent !== FIXED_OUTGOING_RENT) {
+              const fixed: MonthRecord = {
+                ...m,
+                outgoingActual: {
+                  ...m.outgoingActual,
+                  rent: FIXED_OUTGOING_RENT,
+                },
+              };
+              monthsById.set(id, fixed);
+              emittedSignatureById.set(id, monthSignature(fixed));
+              rentChangedMonths.push(fixed);
+              didAnyMonthChange = true;
+            }
+          }
+        }
+
+        if (!snapshot.metadata.fromCache) {
+          hasVerifiedServerCoreMonths = true;
+          const toPushMap = new Map<string, MonthRecord>();
+          if (!hasAttemptedInitialSeed) {
+            for (const m of missingCoreMonths) {
+              toPushMap.set(m.monthId, m);
+            }
+          }
+          if (needsCloudRentMigration) {
+            for (const m of rentChangedMonths) {
+              toPushMap.set(m.monthId, m);
+            }
+          }
+
+          if (toPushMap.size > 0) {
+            hasAttemptedInitialSeed = true;
+            void pushAllMonthsToFirebase(Array.from(toPushMap.values())).then((ok) => {
+              if (ok && needsCloudRentMigration) {
+                setMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
+              }
+            });
+          } else if (needsCloudRentMigration) {
+            setMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
+          }
+        }
+
+        if (didAnyMonthChange && monthsById.size > 0) {
+          const finalMonths = sortMonthsAsc(Array.from(monthsById.values()));
+          scheduleSaveLocalMonths(finalMonths);
+          onMonthsUpdate(finalMonths);
+        }
+      },
+      (error) => {
+        onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage: error?.message || 'Firestore connection error',
+        });
+      }
+    );
+
+    // 2. Subscribe to settings/config for Authorized Admin Email(s), Roommates Roster & Due Date Defaults
+    let lastSettingsSig = '';
     const settingsDocRef = doc(db, 'settings', 'config');
     const unsubSettings = onSnapshot(
       settingsDocRef,
       (docSnap) => {
+        markLiveOnce();
         if (docSnap.exists()) {
           const data = docSnap.data() as {
             adminEmails?: unknown;
             roommates?: unknown;
             dueDateDefaults?: unknown;
           };
+          const sig = JSON.stringify({
+            adminEmails: data?.adminEmails ?? null,
+            roommates: data?.roommates ?? null,
+            dueDateDefaults: data?.dueDateDefaults ?? null,
+          });
+          if (sig === lastSettingsSig) return;
+          lastSettingsSig = sig;
+
           const list = Array.isArray(data?.adminEmails)
             ? normalizeEmailList(data.adminEmails.map(String))
             : [];
@@ -779,108 +1144,29 @@ export async function connectFirebaseAndSubscribe(
       }
     );
 
-    const monthsCol = collection(db, 'months');
-    let hasAttemptedInitialSeed = false;
-
-    const unsubMonths = onSnapshot(
-      monthsCol,
-      (snapshot) => {
-        onSyncStateChange({ mode: 'live', source });
-
-        if (snapshot.empty) {
-          // Wait for server confirmation before seeding so cold IndexedDB cache never overwrites cloud data
-          if (!snapshot.metadata.fromCache && !hasAttemptedInitialSeed) {
-            hasAttemptedInitialSeed = true;
-            const { merged } = mergeWithCoreMonths(localMonthsFallback);
-            const { updated } = ensureMonthDueDates(merged, loadLocalDueDateDefaults());
-            void pushAllMonthsToFirebase(updated);
-          }
-          return;
-        }
-
-        const docs: MonthRecord[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as Partial<MonthRecord>;
-          if (data && data.outgoingActual && data.members) {
-            const monthId = data.monthId || docSnap.id;
-            // Preserve optimistic local state if a debounced write is currently queued for this month
-            const pending = pendingDebouncedMonths.get(monthId);
-            if (pending) {
-              docs.push(pending.month);
-              return;
-            }
-            docs.push({
-              monthId,
-              labelTH: data.labelTH || docSnap.id,
-              labelEN: data.labelEN || docSnap.id,
-              outgoingActual: data.outgoingActual,
-              outgoingPaid: data.outgoingPaid || {
-                rent: false,
-                water: false,
-                electricity: false,
-                internet: false,
-              },
-              outgoingDueDates: data.outgoingDueDates
-                ? { ...data.outgoingDueDates }
-                : undefined,
-              members: data.members,
+    // 3. Subscribe to Firebase Auth state AFTER Firestore listeners (no slow getRedirectResult iframe load)
+    let unsubAuth: Unsubscribe | null = null;
+    if (auth) {
+      try {
+        unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
+          if (firebaseUser && firebaseUser.email) {
+            onAuthUserChange({
+              uid: firebaseUser.uid,
+              email: firebaseUser.email.toLowerCase(),
+              displayName:
+                firebaseUser.displayName || firebaseUser.email.split('@')[0] || 'User',
+              photoURL: sanitizePhotoUrl(firebaseUser.photoURL),
             });
+          } else {
+            onAuthUserChange(null);
           }
         });
-
-        const { merged, missingCoreMonths } = mergeWithCoreMonths(docs);
-        const { updated: withDueDates } = ensureMonthDueDates(
-          merged,
-          loadLocalDueDateDefaults()
-        );
-        const needsCloudRentMigration = !hasMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
-
-        let finalMonths = withDueDates;
-        let rentChangedMonths: MonthRecord[] = [];
-        if (needsCloudRentMigration) {
-          const { normalized, changedMonths } = normalizeRentToFixed(withDueDates);
-          finalMonths = normalized;
-          rentChangedMonths = changedMonths;
-        }
-
-        if (!snapshot.metadata.fromCache) {
-          const toPushMap = new Map<string, MonthRecord>();
-          if (!hasAttemptedInitialSeed) {
-            for (const m of missingCoreMonths) {
-              toPushMap.set(m.monthId, m);
-            }
-          }
-          if (needsCloudRentMigration) {
-            for (const m of rentChangedMonths) {
-              toPushMap.set(m.monthId, m);
-            }
-          }
-
-          if (toPushMap.size > 0) {
-            hasAttemptedInitialSeed = true;
-            void pushAllMonthsToFirebase(Array.from(toPushMap.values())).then((ok) => {
-              if (ok && needsCloudRentMigration) {
-                setMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
-              }
-            });
-          } else if (needsCloudRentMigration) {
-            setMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
-          }
-        }
-
-        if (finalMonths.length > 0) {
-          saveLocalMonths(finalMonths);
-          onMonthsUpdate(finalMonths);
-        }
-      },
-      (error) => {
-        onSyncStateChange({
-          mode: 'error',
-          source,
-          errorMessage: error?.message || 'Firestore connection error',
-        });
+      } catch {
+        onAuthUserChange(null);
       }
-    );
+    } else {
+      onAuthUserChange(null);
+    }
 
     return () => {
       unsubMonths();
@@ -1026,77 +1312,211 @@ export async function saveDueDateDefaultsToFirebase(
   }
 }
 
-const pendingDebouncedMonths = new Map<
-  string,
-  { timerId: number; month: MonthRecord }
->();
+export interface MonthFieldPatch {
+  path: string[];
+  value: unknown;
+}
 
-function clearPendingDebouncedMonth(monthId: string): void {
-  const existing = pendingDebouncedMonths.get(monthId);
+interface PendingDebouncedPatchEntry {
+  timerId: number;
+  patchesByKey: Map<string, MonthFieldPatch>;
+  fallbackMonth: MonthRecord;
+}
+
+const pendingDebouncedPatches = new Map<string, PendingDebouncedPatchEntry>();
+
+function patchKey(path: string[]): string {
+  return path.join('\u0000');
+}
+
+function clearPendingDebouncedMonth(monthId: string): PendingDebouncedPatchEntry | null {
+  const existing = pendingDebouncedPatches.get(monthId) ?? null;
   if (existing) {
     window.clearTimeout(existing.timerId);
-    pendingDebouncedMonths.delete(monthId);
+    pendingDebouncedPatches.delete(monthId);
   }
+  return existing;
 }
 
 function clearAllPendingDebouncedWrites(): void {
-  for (const entry of pendingDebouncedMonths.values()) {
+  for (const entry of pendingDebouncedPatches.values()) {
     window.clearTimeout(entry.timerId);
   }
-  pendingDebouncedMonths.clear();
+  pendingDebouncedPatches.clear();
+}
+
+async function executeFieldPatches(
+  monthId: string,
+  patches: MonthFieldPatch[],
+  fallbackMonth: MonthRecord
+): Promise<boolean> {
+  if (!activeDb) return false;
+  registerOptimisticMonth(fallbackMonth);
+  if (patches.length === 0) {
+    return saveMonthToFirebase(fallbackMonth);
+  }
+
+  beginMonthWrite(monthId);
+  const docRef = doc(activeDb, 'months', monthId);
+  try {
+    const [first, ...rest] = patches;
+    const moreArgs: unknown[] = [];
+    for (const p of rest) {
+      moreArgs.push(new FieldPath(...p.path), p.value);
+    }
+    await updateDoc(docRef, new FieldPath(...first.path), first.value, ...moreArgs);
+    return true;
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    // If document doesn't exist yet on Firestore, create it cleanly with setDoc
+    if (code === 'not-found') {
+      try {
+        await setDoc(docRef, fallbackMonth);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  } finally {
+    endMonthWrite(monthId);
+  }
+}
+
+/**
+ * Immediately sends a tiny targeted field-level updateDoc delta (instead of uploading the full MonthRecord).
+ * Automatically merges any queued debounced patches for the same month so nothing is lost.
+ */
+export async function patchMonthFieldsInFirebase(
+  monthId: string,
+  patches: MonthFieldPatch[],
+  fallbackMonth: MonthRecord
+): Promise<boolean> {
+  const queued = clearPendingDebouncedMonth(monthId);
+  const merged = new Map<string, MonthFieldPatch>();
+  if (queued) {
+    for (const [k, v] of queued.patchesByKey.entries()) {
+      merged.set(k, v);
+    }
+  }
+  for (const p of patches) {
+    merged.set(patchKey(p.path), p);
+  }
+  return executeFieldPatches(monthId, Array.from(merged.values()), fallbackMonth);
+}
+
+/**
+ * Coalesces rapid typing / amount edits into a single small updateDoc call after delayMs.
+ * Automatically flushed immediately on input blur, tab hide, or page unload.
+ */
+export function patchMonthFieldsDebounced(
+  monthId: string,
+  patches: MonthFieldPatch[],
+  fallbackMonth: MonthRecord,
+  delayMs = 200
+): void {
+  registerOptimisticMonth(fallbackMonth);
+  const existing = pendingDebouncedPatches.get(monthId);
+  const patchesByKey = existing ? existing.patchesByKey : new Map<string, MonthFieldPatch>();
+  if (existing) {
+    window.clearTimeout(existing.timerId);
+  }
+  for (const p of patches) {
+    patchesByKey.set(patchKey(p.path), p);
+  }
+  const timerId = window.setTimeout(() => {
+    const current = pendingDebouncedPatches.get(monthId);
+    if (!current) return;
+    pendingDebouncedPatches.delete(monthId);
+    void executeFieldPatches(
+      monthId,
+      Array.from(current.patchesByKey.values()),
+      current.fallbackMonth
+    );
+  }, delayMs);
+
+  pendingDebouncedPatches.set(monthId, {
+    timerId,
+    patchesByKey,
+    fallbackMonth,
+  });
+}
+
+/**
+ * Immediately dispatches any queued debounced writes (for one month or all months).
+ */
+export function flushPendingMonthWrites(monthId?: string): void {
+  if (monthId) {
+    const queued = clearPendingDebouncedMonth(monthId);
+    if (queued) {
+      void executeFieldPatches(
+        monthId,
+        Array.from(queued.patchesByKey.values()),
+        queued.fallbackMonth
+      );
+    }
+    return;
+  }
+
+  for (const [id, queued] of Array.from(pendingDebouncedPatches.entries())) {
+    window.clearTimeout(queued.timerId);
+    pendingDebouncedPatches.delete(id);
+    void executeFieldPatches(
+      id,
+      Array.from(queued.patchesByKey.values()),
+      queued.fallbackMonth
+    );
+  }
 }
 
 export async function saveMonthToFirebase(month: MonthRecord): Promise<boolean> {
   clearPendingDebouncedMonth(month.monthId);
+  registerOptimisticMonth(month);
   if (!activeDb) return false;
+  beginMonthWrite(month.monthId);
   try {
     await setDoc(doc(activeDb, 'months', month.monthId), month);
     return true;
   } catch {
     return false;
+  } finally {
+    endMonthWrite(month.monthId);
   }
 }
 
 export function saveMonthToFirebaseDebounced(
   month: MonthRecord,
-  delayMs = 300
+  delayMs = 200
 ): void {
-  clearPendingDebouncedMonth(month.monthId);
-  const timerId = window.setTimeout(() => {
-    pendingDebouncedMonths.delete(month.monthId);
-    void saveMonthToFirebase(month);
-  }, delayMs);
-  pendingDebouncedMonths.set(month.monthId, { timerId, month });
-}
-
-export async function saveMonthWithBatchToFirebase(month: MonthRecord): Promise<boolean> {
-  clearPendingDebouncedMonth(month.monthId);
-  if (!activeDb) return false;
-  try {
-    const batch = writeBatch(activeDb);
-    batch.set(doc(activeDb, 'months', month.monthId), month);
-    await batch.commit();
-    return true;
-  } catch {
-    return false;
-  }
+  patchMonthFieldsDebounced(month.monthId, [], month, delayMs);
 }
 
 export async function deleteMonthFromFirebase(monthId: string): Promise<boolean> {
   if (isCoreMonthId(monthId)) return false;
   clearPendingDebouncedMonth(monthId);
+  optimisticMonthSignatures.delete(monthId);
   if (!activeDb) return false;
+  beginMonthWrite(monthId);
   try {
     await deleteDoc(doc(activeDb, 'months', monthId));
     return true;
   } catch {
     return false;
+  } finally {
+    endMonthWrite(monthId);
   }
 }
 
 export async function pushAllMonthsToFirebase(months: MonthRecord[]): Promise<boolean> {
   clearAllPendingDebouncedWrites();
   if (!activeDb) return false;
+  for (const m of months) {
+    registerOptimisticMonth(m);
+    beginMonthWrite(m.monthId);
+  }
   try {
     const batch = writeBatch(activeDb);
     for (const month of months) {
@@ -1106,5 +1526,23 @@ export async function pushAllMonthsToFirebase(months: MonthRecord[]): Promise<bo
     return true;
   } catch {
     return false;
+  } finally {
+    for (const m of months) {
+      endMonthWrite(m.monthId);
+    }
   }
+}
+
+// Automatically flush any queued debounced cloud writes & localStorage saves when leaving or hiding tab
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => {
+    flushPendingMonthWrites();
+    flushScheduledLocalSave();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPendingMonthWrites();
+      flushScheduledLocalSave();
+    }
+  });
 }

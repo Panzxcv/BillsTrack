@@ -149,11 +149,12 @@ export function Header({
         <button
           type="button"
           onClick={() => onOpenSettings('firebase')}
-          className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 border border-emerald-500/30 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center justify-center gap-1.5 rounded-full bg-emerald-500/12 border border-emerald-500/30 p-1.5 sm:px-2.5 sm:py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           title={t.firebaseStatusLive}
+          aria-label={t.firebaseLive}
         >
           <Cloud className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">{t.firebaseLive}</span>
+          <span className="hidden md:inline">{t.firebaseLive}</span>
         </button>
       );
     }
@@ -163,10 +164,11 @@ export function Header({
         <button
           type="button"
           onClick={() => onOpenSettings('firebase')}
-          className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/12 border border-sky-500/30 px-2.5 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center justify-center gap-1.5 rounded-full bg-sky-500/12 border border-sky-500/30 p-1.5 sm:px-2.5 sm:py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          aria-label={t.connecting}
         >
           <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
-          <span className="hidden sm:inline">{t.connecting}</span>
+          <span className="hidden md:inline">{t.connecting}</span>
         </button>
       );
     }
@@ -176,11 +178,12 @@ export function Header({
         <button
           type="button"
           onClick={() => onOpenSettings('firebase')}
-          className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/12 border border-rose-500/30 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center justify-center gap-1.5 rounded-full bg-rose-500/12 border border-rose-500/30 p-1.5 sm:px-2.5 sm:py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           title={syncState.errorMessage || t.syncError}
+          aria-label={t.syncError}
         >
           <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">{t.syncError}</span>
+          <span className="hidden md:inline">{t.syncError}</span>
         </button>
       );
     }
@@ -189,11 +192,12 @@ export function Header({
       <button
         type="button"
         onClick={() => onOpenSettings('firebase')}
-        className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800/80 border border-white/[0.08] px-2.5 py-1 text-xs font-medium text-zinc-400 hover:text-zinc-200 hover:border-white/[0.15] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        className="inline-flex items-center justify-center gap-1.5 rounded-full bg-zinc-800/80 border border-white/[0.08] p-1.5 sm:px-2.5 sm:py-1 text-xs font-medium text-zinc-400 hover:text-zinc-200 hover:border-white/[0.15] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         title={t.firebaseStatusLocal}
+        aria-label={t.localMode}
       >
         <CloudOff className="w-3.5 h-3.5 shrink-0" />
-        <span className="hidden sm:inline">{t.localMode}</span>
+        <span className="hidden md:inline">{t.localMode}</span>
       </button>
     );
   };
@@ -203,11 +207,11 @@ export function Header({
     : 'U';
 
   return (
-    <header className="sticky top-0 z-30 bg-[#0B0E14]/90 backdrop-blur-md border-b border-white/[0.08]">
-      <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
+    <header className="sticky top-0 z-40 bg-[#0B0E14]/92 backdrop-blur-md border-b border-white/[0.08]">
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 h-13 sm:h-14 flex items-center justify-between gap-1.5 sm:gap-3">
         {/* Left: Brand Logo + Title + Sync Status Pill */}
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <BillsTrackLogo />
             <h1 className="font-display text-sm sm:text-lg font-bold tracking-tight text-zinc-50 truncate">
               {t.appTitle}
@@ -216,18 +220,18 @@ export function Header({
           {renderSyncPill()}
         </div>
 
-        {/* Right: TH|EN toggle + Google Auth + Admin Lock/PIN fallback + Settings */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Right: TH|EN toggle + Google Auth + Admin Lock/PIN fallback + Bell + Settings */}
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {/* Language Segmented Control */}
           <div
-            className="inline-flex items-center p-0.5 rounded-lg bg-[#131822] border border-white/[0.08]"
+            className="inline-flex items-center p-0.5 rounded-lg bg-[#131822] border border-white/[0.08] shrink-0"
             role="group"
             aria-label="Language"
           >
             <button
               type="button"
               onClick={() => onToggleLang('th')}
-              className={`px-2 sm:px-2.5 py-1.5 min-h-[34px] text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-1.5 sm:px-2.5 py-1 min-h-[30px] sm:min-h-[34px] text-[11px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 lang === 'th'
                   ? 'bg-zinc-100 text-zinc-950'
                   : 'text-zinc-400 hover:text-zinc-100'
@@ -238,7 +242,7 @@ export function Header({
             <button
               type="button"
               onClick={() => onToggleLang('en')}
-              className={`px-2 sm:px-2.5 py-1.5 min-h-[34px] text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-1.5 sm:px-2.5 py-1 min-h-[30px] sm:min-h-[34px] text-[11px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 lang === 'en'
                   ? 'bg-zinc-100 text-zinc-950'
                   : 'text-zinc-400 hover:text-zinc-100'
@@ -250,7 +254,7 @@ export function Header({
 
           {/* Google Sign-In / Signed-In User Control */}
           {authUser ? (
-            <div className="inline-flex items-center gap-1.5 pl-1.5 pr-1 py-1 min-h-[40px] rounded-lg bg-[#131822] border border-white/[0.1] shrink-0">
+            <div className="inline-flex items-center gap-1 sm:gap-1.5 pl-1 pr-0.5 sm:pl-1.5 sm:pr-1 py-0.5 sm:py-1 min-h-[36px] sm:min-h-[40px] rounded-lg bg-[#131822] border border-white/[0.1] shrink-0 min-w-0">
               {/* Avatar */}
               {authUser.photoURL && !avatarFailed ? (
                 <img
@@ -273,14 +277,20 @@ export function Header({
 
               {/* Role Badge */}
               {isGoogleAdmin ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 whitespace-nowrap">
+                <span
+                  title={t.adminBadge}
+                  className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 whitespace-nowrap shrink-0"
+                >
                   <ShieldCheck className="w-3 h-3 shrink-0" />
-                  <span>{t.adminBadge}</span>
+                  <span className="hidden sm:inline">{t.adminBadge}</span>
                 </span>
               ) : (
-                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/30 text-[11px] font-medium text-amber-300 whitespace-nowrap">
-                  <span className="hidden sm:inline">{t.viewOnlyNotAdmin}</span>
-                  <span className="sm:hidden">{t.viewOnly}</span>
+                <span
+                  title={t.viewOnlyNotAdmin}
+                  className="inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/30 text-[10px] sm:text-[11px] font-medium text-amber-300 whitespace-nowrap shrink-0"
+                >
+                  <span className="hidden md:inline">{t.viewOnlyNotAdmin}</span>
+                  <span className="md:hidden">{t.viewOnly}</span>
                 </span>
               )}
 
@@ -290,7 +300,7 @@ export function Header({
                 onClick={onGoogleSignOut}
                 title={t.signOut}
                 aria-label={t.signOut}
-                className="inline-flex items-center justify-center w-8 h-8 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition-colors shrink-0 cursor-pointer"
+                className="inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition-colors shrink-0 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
               </button>
@@ -302,7 +312,7 @@ export function Header({
               onClick={onGoogleSignIn}
               title={t.signInGoogle}
               aria-label={t.signInGoogle}
-              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2.5 sm:px-3 rounded-lg bg-[#131822] border border-white/[0.1] text-xs font-medium text-zinc-100 hover:bg-[#19202D] hover:border-white/[0.2] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-[40px] px-2 sm:px-3 rounded-lg bg-[#131822] border border-white/[0.1] text-xs font-medium text-zinc-100 hover:bg-[#19202D] hover:border-white/[0.2] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {authBusy ? (
                 <Loader2 className="w-4 h-4 animate-spin text-zinc-300 shrink-0" />
@@ -321,7 +331,7 @@ export function Header({
               onClick={onAdminButtonClick}
               title={isAdmin ? t.lockAdmin : t.unlockAdmin}
               aria-label={isAdmin ? t.lockAdmin : t.unlockAdmin}
-              className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] sm:px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isAdmin
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
                   : 'bg-[#131822] border-white/[0.08] text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18]'
@@ -344,7 +354,7 @@ export function Header({
               title={t.remindersTitle}
               aria-label={t.remindersTitle}
               aria-expanded={notificationsOpen}
-              className={`relative inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-lg border transition-colors shrink-0 cursor-pointer ${
+              className={`relative inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] rounded-lg border transition-colors shrink-0 cursor-pointer ${
                 notificationsOpen
                   ? 'bg-[#19202D] border-white/[0.2] text-zinc-50'
                   : 'bg-[#131822] border-white/[0.08] text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18]'
@@ -353,7 +363,7 @@ export function Header({
               <Bell className="w-4 h-4" />
               {urgentReminderCount > 0 && (
                 <span
-                  className={`absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold font-mono-num flex items-center justify-center leading-none border border-[#0B0E14] ${
+                  className={`absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full text-[10px] font-bold font-mono-num tabular-nums flex items-center justify-center leading-none border border-[#0B0E14] ${
                     hasOverdueReminders
                       ? 'bg-rose-500 text-white'
                       : 'bg-amber-400 text-zinc-950'
@@ -387,7 +397,7 @@ export function Header({
             onClick={() => onOpenSettings('firebase')}
             title={t.settings}
             aria-label={t.settings}
-            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-lg bg-[#131822] border border-white/[0.08] text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18] transition-colors shrink-0 cursor-pointer"
+            className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] rounded-lg bg-[#131822] border border-white/[0.08] text-zinc-300 hover:text-zinc-100 hover:border-white/[0.18] transition-colors shrink-0 cursor-pointer"
           >
             <Settings className="w-4 h-4" />
           </button>

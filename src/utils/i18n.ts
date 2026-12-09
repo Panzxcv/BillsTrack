@@ -256,18 +256,21 @@ export const COPY = {
     leadDaysOption: (days: number) => `${days} วัน`,
     dueDateDefaultsTitle: 'วันครบกำหนดเริ่มต้น (รายเดือน)',
     dueDateDefaultsDesc:
-      'กำหนดวันที่ของแต่ละเดือน เพื่อให้เดือนใหม่ที่สร้างกรอกวันครบกำหนดให้อัตโนมัติ',
-    roommateDefaultDayLabel: 'วันครบกำหนดสมาชิก (วันที่ 1–31)',
-    outgoingDefaultDaysLabel: 'วันครบกำหนดรายจ่าย (วันที่ 1–31)',
+      'กำหนดวันที่ของเดือนบิลสำหรับสมาชิก และวันที่ของเดือนถัดไปสำหรับรายจ่าย (ค่าเริ่มต้น: วันที่ 5 ของเดือนถัดไป) เพื่อให้เดือนใหม่กรอกให้อัตโนมัติ',
+    roommateDefaultDayLabel: 'วันครบกำหนดสมาชิก — เดือนบิล (วันที่ 1–31)',
+    outgoingDefaultDaysLabel: 'วันครบกำหนดรายจ่าย — เดือนถัดไป (วันที่ 1–31)',
     saveDueDefaultsBtn: 'บันทึกค่าเริ่มต้น',
     applyDefaultsCurrentMonth: 'ใช้กับเดือนนี้',
     applyDefaultsAllMonths: 'ใช้กับทุกเดือน',
+    setAllOutgoingFifthNextMonth: 'ตั้งทั้งหมดเป็นวันที่ 5 เดือนถัดไป',
+    setAllOutgoingFifthToast: (monthLabel: string, dateFormatted: string) =>
+      `ตั้งวันครบกำหนดรายจ่ายทั้งหมดของ ${monthLabel} เป็น ${dateFormatted} แล้ว`,
     dueDefaultsSavedToast: 'บันทึกวันครบกำหนดเริ่มต้นแล้ว',
     dueDefaultsAppliedCurrentToast: (monthLabel: string) =>
       `อัปเดตวันครบกำหนดเริ่มต้นให้เดือน ${monthLabel} แล้ว`,
     dueDefaultsAppliedAllToast: 'อัปเดตวันครบกำหนดเริ่มต้นให้ทุกเดือนแล้ว',
-    previewDueDates: (roommateDate: string, rentDate: string) =>
-      `ครบกำหนดสมาชิก ${roommateDate} · ค่าเช่า ${rentDate}`,
+    previewDueDates: (roommateDate: string, outgoingDate: string) =>
+      `ครบกำหนดสมาชิก ${roommateDate} · รายจ่าย ${outgoingDate}`,
     // Grouped Reminders, Filters, Quick Mark Paid & Color Picker
     remindersSectionRoommates: 'รายรับค้างชำระ',
     remindersSectionBills: 'รายจ่ายค้างชำระ',
@@ -280,6 +283,26 @@ export const COPY = {
     quickMarkedPaidToast: (name: string, monthLabel: string) =>
       `บันทึกจ่ายครบแล้ว: ${name} (${monthLabel})`,
     roommateColorLabel: 'สีประจำตัวสมาชิก',
+    // Mobile/Tablet Segmented Switcher & Compact Controls
+    tabOverview: 'ภาพรวม',
+    tabRoommates: 'รายรับ',
+    tabBills: 'รายจ่าย',
+    whoStillOwesTitle: 'ยอดค้างโอนเดือนนี้',
+    allRoommatesSettled: 'สมาชิกทุกคนจ่ายครบแล้วในเดือนนี้',
+    outgoingStatusLabel: 'สถานะรายจ่ายเดือนนี้',
+    viewAllRoommates: 'ดูสมาชิกทั้งหมด',
+    viewAllBills: 'ดูรายจ่ายทั้งหมด',
+    compactItemsBtn: 'ย่อรายการ',
+    expandItemsBtn: 'ขยายทั้งหมด',
+    compactHiddenSummary: (paidCount: number, zeroCount: number) => {
+      const parts: string[] = [];
+      if (paidCount > 0) parts.push(`จ่ายแล้ว ${paidCount}`);
+      if (zeroCount > 0) parts.push(`฿0 จำนวน ${zeroCount}`);
+      return parts.join(' · ');
+    },
+    compactAllSettledSummary: (count: number) => `จ่ายครบ ${count} รายการแล้ว`,
+    showDetails: 'ดูรายละเอียด',
+    hideDetails: 'ย่อกลับ',
   },
   en: {
     appTitle: 'BillsTrack',
@@ -493,18 +516,21 @@ export const COPY = {
     leadDaysOption: (days: number) => `${days}d`,
     dueDateDefaultsTitle: 'Default Due Dates (Day of Month)',
     dueDateDefaultsDesc:
-      'Set default day-of-month rules so newly created months automatically populate due dates.',
-    roommateDefaultDayLabel: 'Roommates Due Day (1–31)',
-    outgoingDefaultDaysLabel: 'Outgoing Bills Due Day (1–31)',
+      'Set default day-of-month for roommates and next-month day for outgoing bills (default: 5th of next month) so newly created months auto-populate due dates.',
+    roommateDefaultDayLabel: 'Roommates Due Day — Billing Month (1–31)',
+    outgoingDefaultDaysLabel: 'Outgoing Bills Due Day — Next Month (1–31)',
     saveDueDefaultsBtn: 'Save Defaults',
     applyDefaultsCurrentMonth: 'Apply to Current Month',
     applyDefaultsAllMonths: 'Apply to All Months',
+    setAllOutgoingFifthNextMonth: 'Set All to 5th of Next Month',
+    setAllOutgoingFifthToast: (monthLabel: string, dateFormatted: string) =>
+      `Set all outgoing bills for ${monthLabel} to ${dateFormatted}`,
     dueDefaultsSavedToast: 'Default due dates saved',
     dueDefaultsAppliedCurrentToast: (monthLabel: string) =>
       `Applied default due dates to ${monthLabel}`,
     dueDefaultsAppliedAllToast: 'Applied default due dates to all months',
-    previewDueDates: (roommateDate: string, rentDate: string) =>
-      `Roommates due ${roommateDate} · Rent due ${rentDate}`,
+    previewDueDates: (roommateDate: string, outgoingDate: string) =>
+      `Roommates due ${roommateDate} · Outgoing due ${outgoingDate}`,
     // Grouped Reminders, Filters, Quick Mark Paid & Color Picker
     remindersSectionRoommates: 'Roommate Collections',
     remindersSectionBills: 'Outgoing Bills',
@@ -517,6 +543,26 @@ export const COPY = {
     quickMarkedPaidToast: (name: string, monthLabel: string) =>
       `Marked paid: ${name} (${monthLabel})`,
     roommateColorLabel: 'Accent Color',
+    // Mobile/Tablet Segmented Switcher & Compact Controls
+    tabOverview: 'Overview',
+    tabRoommates: 'Roommates',
+    tabBills: 'Bills',
+    whoStillOwesTitle: 'Still Owed This Month',
+    allRoommatesSettled: 'All roommates are settled for this month.',
+    outgoingStatusLabel: 'Outgoing Bills Status',
+    viewAllRoommates: 'Open Roommates',
+    viewAllBills: 'Open Bills',
+    compactItemsBtn: 'Compact',
+    expandItemsBtn: 'Expand Items',
+    compactHiddenSummary: (paidCount: number, zeroCount: number) => {
+      const parts: string[] = [];
+      if (paidCount > 0) parts.push(`${paidCount} paid`);
+      if (zeroCount > 0) parts.push(`${zeroCount} zero-baht`);
+      return parts.join(' · ');
+    },
+    compactAllSettledSummary: (count: number) => `All ${count} items paid`,
+    showDetails: 'Show all',
+    hideDetails: 'Collapse',
   },
 };
 
