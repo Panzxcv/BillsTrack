@@ -18,7 +18,6 @@ import {
   doc,
   enableNetwork,
   FieldPath,
-  getDocFromServer,
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
@@ -541,10 +540,15 @@ export function getEnvFirebaseConfig(): FirebaseConfigValues | null {
     const apiKey = env.VITE_FIREBASE_API_KEY?.trim() || '';
     const projectId = env.VITE_FIREBASE_PROJECT_ID?.trim() || '';
     if (!apiKey || !projectId) return null;
-    const databaseId =
+    const rawDatabaseId =
       env.VITE_FIREBASE_DATABASE_ID?.trim() ||
       env.VITE_FIRESTORE_DATABASE_ID?.trim() ||
       '';
+    const databaseId =
+      rawDatabaseId ||
+      (projectId === DEFAULT_FIREBASE_CONFIG.projectId
+        ? DEFAULT_FIREBASE_CONFIG.databaseId || ''
+        : '');
     return {
       apiKey,
       authDomain: env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || `${projectId}.firebaseapp.com`,
@@ -567,15 +571,21 @@ export function loadSavedFirebaseConfig(): FirebaseConfigValues | null {
       firestoreDatabaseId?: string;
     };
     if (parsed.apiKey?.trim() && parsed.projectId?.trim()) {
-      const databaseId = (
+      const projectId = parsed.projectId.trim();
+      const rawDatabaseId = (
         parsed.databaseId ||
         parsed.firestoreDatabaseId ||
         ''
       ).trim();
+      const databaseId =
+        rawDatabaseId ||
+        (projectId === DEFAULT_FIREBASE_CONFIG.projectId
+          ? DEFAULT_FIREBASE_CONFIG.databaseId || ''
+          : '');
       return {
         apiKey: parsed.apiKey.trim(),
         authDomain: parsed.authDomain?.trim() || '',
-        projectId: parsed.projectId.trim(),
+        projectId,
         storageBucket: parsed.storageBucket?.trim() || '',
         messagingSenderId: parsed.messagingSenderId?.trim() || '',
         appId: parsed.appId?.trim() || '',
@@ -699,15 +709,29 @@ function initFirestoreSingleton(
   forceLongPolling = false
 ): Firestore {
   const dbId = normalizeDatabaseId(databaseId);
-  const transportSettings: FirestoreSettings = forceLongPolling
-    ? {
-        experimentalForceLongPolling: true,
-        ignoreUndefinedProperties: true,
-      }
-    : {
-        experimentalAutoDetectLongPolling: true,
-        ignoreUndefinedProperties: true,
-      };
+
+  // In recovery mode (forced long-polling), bypass IndexedDB persistence as well so
+  // locked/blocked IndexedDB on strict browsers or multi-tab PCs can never stall sync.
+  if (forceLongPolling) {
+    const recoverySettings: FirestoreSettings = {
+      experimentalForceLongPolling: true,
+      experimentalLongPollingOptions: { timeoutSeconds: 30 },
+      ignoreUndefinedProperties: true,
+      localCache: memoryLocalCache(),
+    };
+    try {
+      return dbId
+        ? initializeFirestore(app, recoverySettings, dbId)
+        : initializeFirestore(app, recoverySettings);
+    } catch {
+      return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    }
+  }
+
+  const transportSettings: FirestoreSettings = {
+    experimentalAutoDetectLongPolling: true,
+    ignoreUndefinedProperties: true,
+  };
 
   try {
     const persistentSettings: FirestoreSettings = {
@@ -922,6 +946,60 @@ export interface FirebaseSubscriptionCallbacks {
   onRemoteUpdate?: () => void;
 }
 
+// ============================================================================
+// Firestore REST Decoder (Fallback when PC firewall/antivirus blocks WebChannel)
+// ============================================================================
+
+interface FirestoreRestValue {
+  nullValue?: null;
+  booleanValue?: boolean;
+  integerValue?: string | number;
+  doubleValue?: number;
+  timestampValue?: string;
+  stringValue?: string;
+  arrayValue?: { values?: FirestoreRestValue[] };
+  mapValue?: { fields?: Record<string, FirestoreRestValue> };
+}
+
+interface FirestoreRestDocument {
+  name?: string;
+  fields?: Record<string, FirestoreRestValue>;
+}
+
+function decodeFirestoreRestValue(val: FirestoreRestValue | undefined): unknown {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('timestampValue' in val) return String(val.timestampValue);
+  if ('arrayValue' in val) {
+    return (val.arrayValue?.values ?? []).map((item) => decodeFirestoreRestValue(item));
+  }
+  if ('mapValue' in val) {
+    return decodeFirestoreRestFields(val.mapValue?.fields);
+  }
+  return undefined;
+}
+
+function decodeFirestoreRestFields(
+  fields?: Record<string, FirestoreRestValue>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreRestValue(v);
+  }
+  return out;
+}
+
+function extractDocIdFromRestName(name?: string): string {
+  if (!name) return '';
+  const idx = name.lastIndexOf('/');
+  return idx >= 0 ? name.slice(idx + 1) : name;
+}
+
 export function subscribeToFirebaseSync(
   callbacks: FirebaseSubscriptionCallbacks
 ): Unsubscribe {
@@ -968,6 +1046,7 @@ export function subscribeToFirebaseSync(
     auth = services.auth;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to initialize Firebase';
+    console.warn('[BillsTrack Sync] Firebase init failed:', message);
     callbacks.onSyncStateChange({ mode: 'error', source, errorMessage: message });
     callbacks.onAuthUserChange(null);
     return () => {};
@@ -979,9 +1058,11 @@ export function subscribeToFirebaseSync(
   let hasEverReachedServer = false;
   let hadPermissionError = false;
   let hasRetriedAfterAuth = false;
+  let restFallbackActive = false;
   let disposed = false;
   let diagnosticTimerId: number | null = null;
   let fallbackTimerId: number | null = null;
+  let restPollIntervalId: number | null = null;
   let probeAbortController: AbortController | null = null;
   let activeSubUnsub: Unsubscribe | null = null;
 
@@ -998,6 +1079,14 @@ export function subscribeToFirebaseSync(
       probeAbortController.abort();
       probeAbortController = null;
     }
+  };
+
+  const clearRestPolling = () => {
+    if (restPollIntervalId !== null) {
+      window.clearInterval(restPollIntervalId);
+      restPollIntervalId = null;
+    }
+    restFallbackActive = false;
   };
 
   const emitSyncState = (fromCache: boolean, hasPendingWrites: boolean) => {
@@ -1029,12 +1118,139 @@ export function subscribeToFirebaseSync(
   }
 
   let hasReceivedFirstMonthsSnapshot = false;
+  let lastConfigSig = '';
+
+  const applyConfigData = (
+    data: Partial<AppConfigDoc> | null,
+    isFromServer: boolean,
+    hasPendingWrites: boolean
+  ) => {
+    if (disposed) return;
+    if (!data) {
+      callbacks.onConfigUpdate({
+        adminEmails: loadLocalAdminEmails(),
+        roommates: loadLocalRoommates(),
+        dueDateDefaults: loadLocalDueDateDefaults(),
+        loadedFromCloud: true,
+      });
+      return;
+    }
+
+    const adminEmails =
+      Array.isArray(data.adminEmails) && data.adminEmails.length > 0
+        ? normalizeEmailList(data.adminEmails.map(String))
+        : [...DEFAULT_ADMIN_EMAILS];
+    const cloudRoommates = normalizeRoommatesList(data.roommates);
+    const roommates =
+      cloudRoommates.length > 0 ? cloudRoommates : loadLocalRoommates();
+    const dueDateDefaults = data.dueDateDefaults
+      ? normalizeDueDateDefaults(data.dueDateDefaults)
+      : loadLocalDueDateDefaults();
+
+    const sig = JSON.stringify({
+      adminEmails,
+      roommates,
+      dueDateDefaults,
+    });
+    if (sig === lastConfigSig) return;
+
+    const isRemoteConfigUpdate =
+      lastConfigSig !== '' && isFromServer && !hasPendingWrites;
+    lastConfigSig = sig;
+
+    saveLocalAdminEmails(adminEmails);
+    saveLocalRoommates(roommates);
+    saveLocalDueDateDefaults(dueDateDefaults);
+
+    callbacks.onConfigUpdate({
+      adminEmails,
+      roommates,
+      dueDateDefaults,
+      loadedFromCloud: true,
+    });
+
+    if (isRemoteConfigUpdate) {
+      callbacks.onRemoteUpdate?.();
+    }
+  };
+
+  const applyFullMonthsListFromServer = (
+    rawDocs: Array<{ id: string; data: Partial<MonthRecord> }>,
+    notifyRemoteIfChanged: boolean
+  ) => {
+    if (disposed || rawDocs.length === 0) return;
+
+    const defaults = loadLocalDueDateDefaults();
+    let didAnyMonthChange = false;
+    let hasGenuineRemoteChange = false;
+    const seenIds = new Set<string>();
+
+    for (const item of rawDocs) {
+      const monthId = item.data?.monthId || item.id;
+      seenIds.add(monthId);
+
+      const pendingPatch = pendingDebouncedPatches.get(monthId);
+      if (pendingPatch) {
+        const pendingSig = monthContentSignature(pendingPatch.fallbackMonth);
+        monthsById.set(monthId, pendingPatch.fallbackMonth);
+        emittedSigById.set(monthId, pendingSig);
+        continue;
+      }
+
+      const parsed = parseMonthDoc(item.id, item.data, defaults);
+      if (!parsed) continue;
+
+      const sig = monthContentSignature(parsed);
+      if (emittedSigById.get(monthId) !== sig) {
+        const matchesOwnOptimistic = optimisticSignatureByMonth.get(monthId) === sig;
+        monthsById.set(monthId, parsed);
+        emittedSigById.set(monthId, sig);
+        didAnyMonthChange = true;
+        if (notifyRemoteIfChanged && !matchesOwnOptimistic) {
+          hasGenuineRemoteChange = true;
+        }
+      }
+    }
+
+    for (const existingId of Array.from(monthsById.keys())) {
+      if (!seenIds.has(existingId) && !isCoreMonthId(existingId)) {
+        monthsById.delete(existingId);
+        emittedSigById.delete(existingId);
+        didAnyMonthChange = true;
+      }
+    }
+    for (const [coreId, coreSeed] of getSeedMonthsMap().entries()) {
+      if (!monthsById.has(coreId)) {
+        const withDue = applyDueDateDefaultsToMonth(coreSeed, defaults, {
+          overwriteExisting: false,
+        });
+        monthsById.set(coreId, withDue);
+        emittedSigById.set(coreId, monthContentSignature(withDue));
+        didAnyMonthChange = true;
+      }
+    }
+
+    hasReceivedFirstMonthsSnapshot = true;
+
+    if (didAnyMonthChange && monthsById.size > 0) {
+      const sorted = sortMonthsAsc(Array.from(monthsById.values()));
+      scheduleSaveLocalMonths(sorted);
+      callbacks.onMonthsUpdate(sorted);
+      if (hasGenuineRemoteChange) {
+        callbacks.onRemoteUpdate?.();
+      }
+    }
+  };
 
   const unsubMonths = onSnapshot(
     collection(db, MONTHS_COLLECTION),
     { includeMetadataChanges: true },
     (snapshot) => {
       const { fromCache, hasPendingWrites } = snapshot.metadata;
+      if (!fromCache && restFallbackActive) {
+        // Real-time stream came alive on its own — stop REST polling immediately
+        clearRestPolling();
+      }
       emitSyncState(fromCache, hasPendingWrites);
 
       if (snapshot.empty) {
@@ -1148,12 +1364,33 @@ export function subscribeToFirebaseSync(
       }
     },
     (error) => {
-      if (
+      console.warn('[BillsTrack Sync] months listener error:', error?.code, error?.message);
+      clearDiagnosticTimers();
+      const isPermErr =
         error?.code === 'permission-denied' ||
-        /permission/i.test(error?.message || '')
-      ) {
+        error?.code === 'unauthenticated' ||
+        /permission/i.test(error?.message || '');
+      if (isPermErr) {
         hadPermissionError = true;
+        callbacks.onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage:
+            'Firestore permission denied — check Security Rules in Firebase Console or sign in with Google.',
+          fromCache: lastFromCache,
+          isSyncing: lastHasPendingWrites,
+          lastSyncedAt,
+        });
+        return;
       }
+
+      // Non-permission SDK failure (e.g. IndexedDB lock, failed-precondition, unavailable,
+      // or PC firewall blocking WebChannel) -> run diagnostic & automatic transport/REST recovery.
+      if (!disposed && !restFallbackActive) {
+        void runConnectionDiagnostic();
+        return;
+      }
+
       callbacks.onSyncStateChange({
         mode: 'error',
         source,
@@ -1166,78 +1403,153 @@ export function subscribeToFirebaseSync(
   );
 
   // 2. Live subscription to consolidated `config/app`
-  let lastConfigSig = '';
-
   const unsubConfig = onSnapshot(
     doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID),
     { includeMetadataChanges: true },
     (docSnap) => {
-      if (!docSnap.metadata.fromCache) {
-        emitSyncState(false, lastHasPendingWrites);
-      }
-
-      if (!docSnap.exists()) {
-        callbacks.onConfigUpdate({
-          adminEmails: loadLocalAdminEmails(),
-          roommates: loadLocalRoommates(),
-          dueDateDefaults: loadLocalDueDateDefaults(),
-          loadedFromCloud: true,
-        });
-        return;
-      }
-
-      const data = docSnap.data() as Partial<AppConfigDoc>;
-      const adminEmails =
-        Array.isArray(data.adminEmails) && data.adminEmails.length > 0
-          ? normalizeEmailList(data.adminEmails.map(String))
-          : [...DEFAULT_ADMIN_EMAILS];
-      const cloudRoommates = normalizeRoommatesList(data.roommates);
-      const roommates =
-        cloudRoommates.length > 0 ? cloudRoommates : loadLocalRoommates();
-      const dueDateDefaults = data.dueDateDefaults
-        ? normalizeDueDateDefaults(data.dueDateDefaults)
-        : loadLocalDueDateDefaults();
-
-      const sig = JSON.stringify({
-        adminEmails,
-        roommates,
-        dueDateDefaults,
-      });
-      if (sig === lastConfigSig) return;
-
-      const isRemoteConfigUpdate =
-        lastConfigSig !== '' &&
-        !docSnap.metadata.fromCache &&
-        !docSnap.metadata.hasPendingWrites;
-      lastConfigSig = sig;
-
-      saveLocalAdminEmails(adminEmails);
-      saveLocalRoommates(roommates);
-      saveLocalDueDateDefaults(dueDateDefaults);
-
-      callbacks.onConfigUpdate({
-        adminEmails,
-        roommates,
-        dueDateDefaults,
-        loadedFromCloud: true,
-      });
-
-      if (isRemoteConfigUpdate) {
-        callbacks.onRemoteUpdate?.();
-      }
+      applyConfigData(
+        docSnap.exists() ? (docSnap.data() as Partial<AppConfigDoc>) : null,
+        !docSnap.metadata.fromCache,
+        docSnap.metadata.hasPendingWrites
+      );
     },
     () => {
-      callbacks.onConfigUpdate({
-        adminEmails: loadLocalAdminEmails(),
-        roommates: loadLocalRoommates(),
-        dueDateDefaults: loadLocalDueDateDefaults(),
-        loadedFromCloud: true,
-      });
+      applyConfigData(null, false, false);
     }
   );
 
-  // Run a lightweight diagnostic probe ONLY if Firestore hasn't reached the server within 2.5s.
-  // Healthy connections reach the server in <500ms and cancel this timer before it ever fires.
+  const buildAuthHeaders = async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (auth?.currentUser) {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        if (token) headers.Authorization = `Bearer ${token}`;
+      } catch {
+        // Proceed unauthenticated (public read rules)
+      }
+    }
+    return headers;
+  };
+
+  // HTTPS REST sync fallback: only activated if a PC's firewall/antivirus/proxy blocks
+  // Firestore's real-time WebChannel streaming even after forced long-polling fallback.
+  const syncOnceViaRest = async (isPollingRefresh: boolean): Promise<boolean> => {
+    if (disposed) return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+
+    const effectiveDbId = normalizeDatabaseId(config.databaseId) ?? '(default)';
+    const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      config.projectId
+    )}/databases/${encodeURIComponent(effectiveDbId)}/documents`;
+    const apiKeyParam = `key=${encodeURIComponent(config.apiKey)}`;
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 10000);
+    try {
+      const headers = await buildAuthHeaders();
+      const [configRes, monthsRes] = await Promise.all([
+        fetch(`${baseUrl}/${CONFIG_COLLECTION}/${CONFIG_DOC_ID}?${apiKeyParam}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        }),
+        fetch(`${baseUrl}/${MONTHS_COLLECTION}?pageSize=100&${apiKeyParam}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        }),
+      ]);
+
+      if (disposed) return false;
+
+      if (monthsRes.status === 403 || configRes.status === 403) {
+        hadPermissionError = true;
+        return false;
+      }
+
+      if (configRes.ok) {
+        const cfgDoc = (await configRes.json()) as FirestoreRestDocument;
+        const decodedCfg = decodeFirestoreRestFields(
+          cfgDoc.fields
+        ) as Partial<AppConfigDoc>;
+        applyConfigData(decodedCfg, true, false);
+      }
+
+      if (monthsRes.ok) {
+        const collected: Array<{ id: string; data: Partial<MonthRecord> }> = [];
+        let page = (await monthsRes.json()) as {
+          documents?: FirestoreRestDocument[];
+          nextPageToken?: string;
+        };
+
+        for (const d of page.documents ?? []) {
+          const id = extractDocIdFromRestName(d.name);
+          if (id) {
+            collected.push({
+              id,
+              data: decodeFirestoreRestFields(d.fields) as Partial<MonthRecord>,
+            });
+          }
+        }
+
+        // Follow pagination safely if there are >100 months
+        let pageGuard = 0;
+        while (page.nextPageToken && pageGuard < 5 && !disposed) {
+          pageGuard += 1;
+          const nextRes = await fetch(
+            `${baseUrl}/${MONTHS_COLLECTION}?pageSize=100&pageToken=${encodeURIComponent(
+              page.nextPageToken
+            )}&${apiKeyParam}`,
+            { method: 'GET', headers, signal: controller.signal }
+          );
+          if (!nextRes.ok) break;
+          page = (await nextRes.json()) as {
+            documents?: FirestoreRestDocument[];
+            nextPageToken?: string;
+          };
+          for (const d of page.documents ?? []) {
+            const id = extractDocIdFromRestName(d.name);
+            if (id) {
+              collected.push({
+                id,
+                data: decodeFirestoreRestFields(d.fields) as Partial<MonthRecord>,
+              });
+            }
+          }
+        }
+
+        applyFullMonthsListFromServer(collected, isPollingRefresh);
+        emitSyncState(false, false);
+        return true;
+      }
+
+      return false;
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
+  };
+
+  const activateRestFallback = async (): Promise<boolean> => {
+    if (disposed) return false;
+    const ok = await syncOnceViaRest(false);
+    if (!ok || disposed) return false;
+    restFallbackActive = true;
+    if (restPollIntervalId === null) {
+      restPollIntervalId = window.setInterval(() => {
+        if (disposed || !restFallbackActive) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        void syncOnceViaRest(true);
+      }, 20000);
+    }
+    return true;
+  };
+
+  // Run a lightweight diagnostic probe ONLY if Firestore hasn't reached the server within 4.5s
+  // (6s in forced long-polling mode). Healthy connections reach the server in <1s and cancel this timer.
   const runConnectionDiagnostic = async () => {
     if (disposed || hasEverReachedServer) return;
 
@@ -1260,19 +1572,10 @@ export function subscribeToFirebaseSync(
     )}`;
 
     probeAbortController = new AbortController();
-    const abortTimeout = window.setTimeout(() => probeAbortController?.abort(), 7000);
+    const abortTimeout = window.setTimeout(() => probeAbortController?.abort(), 8000);
 
     try {
-      const headers: Record<string, string> = {};
-      if (auth?.currentUser) {
-        try {
-          const token = await auth.currentUser.getIdToken();
-          if (token) headers.Authorization = `Bearer ${token}`;
-        } catch {
-          // Proceed unauthenticated
-        }
-      }
-
+      const headers = await buildAuthHeaders();
       const res = await fetch(probeUrl, {
         method: 'GET',
         headers,
@@ -1294,6 +1597,7 @@ export function subscribeToFirebaseSync(
       }
 
       if (res.status === 404 && /database .* does not exist/i.test(errMsg)) {
+        console.warn('[BillsTrack Sync] Database not found:', effectiveDbId, errMsg);
         callbacks.onSyncStateChange({
           mode: 'error',
           source,
@@ -1305,6 +1609,7 @@ export function subscribeToFirebaseSync(
       }
 
       if (res.status === 403 && /has not been used|disabled/i.test(errMsg)) {
+        console.warn('[BillsTrack Sync] Firestore API disabled:', errMsg);
         callbacks.onSyncStateChange({
           mode: 'error',
           source,
@@ -1317,6 +1622,7 @@ export function subscribeToFirebaseSync(
 
       if (res.status === 403) {
         hadPermissionError = true;
+        console.warn('[BillsTrack Sync] Permission denied:', errMsg);
         callbacks.onSyncStateChange({
           mode: 'error',
           source,
@@ -1329,6 +1635,7 @@ export function subscribeToFirebaseSync(
       }
 
       if (res.status === 400) {
+        console.warn('[BillsTrack Sync] Invalid config:', errMsg);
         callbacks.onSyncStateChange({
           mode: 'error',
           source,
@@ -1340,46 +1647,27 @@ export function subscribeToFirebaseSync(
       }
 
       // HTTP 200 or 404 "Document not found" confirms the database EXISTS & is reachable!
-      // Nudge the SDK stream with a 4s-bounded getDocFromServer; if WebChannel is blocked
-      // by proxy/iframe, automatically retry once using forced long-polling.
-      let nudgeTimer: number | null = null;
-      try {
-        await Promise.race([
-          getDocFromServer(doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID)),
-          new Promise<never>((_, reject) => {
-            nudgeTimer = window.setTimeout(() => reject(new Error('nudge-timeout')), 4000);
-          }),
-        ]);
-        if (!disposed) {
-          emitSyncState(false, lastHasPendingWrites);
-        }
-        return;
-      } catch {
-        // Fall through to forced long-polling recovery if not already tried
-      } finally {
-        if (nudgeTimer !== null) window.clearTimeout(nudgeTimer);
-      }
-
-      if (disposed || hasEverReachedServer) return;
-
+      // Step 1: If still on default WebChannel/IndexedDB transport, cleanly switch once to
+      // forced long-polling + memory cache (fixes Windows AV/proxy & strict IndexedDB PCs).
       if (!useForcedLongPolling) {
-        // Unsubscribe current listeners & detach activeSubscriptionTeardown before resetting
-        // so this outer subscription stays undisposed and hands off cleanly to long-polling.
-        if (activeSubscriptionTeardown === teardown) {
-          activeSubscriptionTeardown = null;
-        }
-        unsubMonths();
-        unsubConfig();
-        if (unsubAuth) {
-          unsubAuth();
-          unsubAuth = null;
-        }
+        console.warn(
+          '[BillsTrack Sync] Switching to forced long-polling + memory cache fallback'
+        );
+        detachOwnListeners();
         await resetFirebaseClient({ forceLongPolling: true });
         if (!disposed) {
           activeSubUnsub = subscribeToFirebaseSync(callbacks);
         }
         return;
       }
+
+      // Step 2: Forced long-polling stream is ALSO blocked on this PC (e.g. strict firewall/AV),
+      // while standard HTTPS REST succeeded above — sync cleanly via Firestore REST polling!
+      console.warn(
+        '[BillsTrack Sync] Real-time stream blocked; activating HTTPS REST sync fallback'
+      );
+      const restOk = await activateRestFallback();
+      if (restOk || disposed || hasEverReachedServer) return;
 
       callbacks.onSyncStateChange({
         mode: 'error',
@@ -1389,8 +1677,9 @@ export function subscribeToFirebaseSync(
         fromCache: true,
         isSyncing: false,
       });
-    } catch {
+    } catch (probeErr) {
       if (disposed || hasEverReachedServer) return;
+      console.warn('[BillsTrack Sync] Probe failed:', probeErr);
       // Network/CORS failure on probe: give SDK a brief grace period, then surface offline/unreachable
       fallbackTimerId = window.setTimeout(() => {
         if (disposed || hasEverReachedServer) return;
@@ -1409,12 +1698,67 @@ export function subscribeToFirebaseSync(
     }
   };
 
-  diagnosticTimerId = window.setTimeout(() => {
-    void runConnectionDiagnostic();
-  }, 2500);
+  diagnosticTimerId = window.setTimeout(
+    () => {
+      void runConnectionDiagnostic();
+    },
+    useForcedLongPolling ? 6000 : 4500
+  );
+
+  // Automatically recover when a PC reconnects to Wi-Fi / wakes up from sleep
+  const handleOnline = () => {
+    if (disposed) return;
+    if (restFallbackActive) {
+      void syncOnceViaRest(true);
+      return;
+    }
+    void enableNetwork(db).catch(() => {});
+    if (!hasEverReachedServer) {
+      clearDiagnosticTimers();
+      diagnosticTimerId = window.setTimeout(() => {
+        void runConnectionDiagnostic();
+      }, 1500);
+    }
+  };
+  const handleVisibility = () => {
+    if (disposed || document.visibilityState !== 'visible') return;
+    if (restFallbackActive) {
+      void syncOnceViaRest(true);
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibility);
+  }
 
   // 3. Firebase Auth state listener (runs alongside Firestore without blocking UI)
   let unsubAuth: Unsubscribe | null = null;
+  let ownListenersDetached = false;
+
+  const detachOwnListeners = () => {
+    if (ownListenersDetached) return;
+    ownListenersDetached = true;
+    clearDiagnosticTimers();
+    clearRestPolling();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    }
+    if (activeSubscriptionTeardown === teardown) {
+      activeSubscriptionTeardown = null;
+    }
+    unsubMonths();
+    unsubConfig();
+    if (unsubAuth) {
+      unsubAuth();
+      unsubAuth = null;
+    }
+  };
+
   if (auth) {
     try {
       unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
@@ -1431,16 +1775,7 @@ export function subscribeToFirebaseSync(
           if (hadPermissionError && !hasRetriedAfterAuth && !disposed) {
             hasRetriedAfterAuth = true;
             hadPermissionError = false;
-            clearDiagnosticTimers();
-            if (activeSubscriptionTeardown === teardown) {
-              activeSubscriptionTeardown = null;
-            }
-            unsubMonths();
-            unsubConfig();
-            if (unsubAuth) {
-              unsubAuth();
-              unsubAuth = null;
-            }
+            detachOwnListeners();
             activeSubUnsub = subscribeToFirebaseSync(callbacks);
           }
         } else {
@@ -1457,16 +1792,10 @@ export function subscribeToFirebaseSync(
   const teardown = () => {
     if (disposed) return;
     disposed = true;
-    clearDiagnosticTimers();
-    unsubMonths();
-    unsubConfig();
-    if (unsubAuth) unsubAuth();
+    detachOwnListeners();
     if (activeSubUnsub) {
       activeSubUnsub();
       activeSubUnsub = null;
-    }
-    if (activeSubscriptionTeardown === teardown) {
-      activeSubscriptionTeardown = null;
     }
   };
 
