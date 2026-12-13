@@ -18,7 +18,7 @@ export const DEFAULT_ROOMMATES: RoommateProfile[] = [
   {
     id: 'พี่เอิ้ก',
     labelTH: 'พี่เอิ้ก',
-    labelEN: "P'Eak",
+    labelEN: "P'Eark",
     defaultRent: 3000,
     splitsUtilities: true,
     color: '#10B981',
@@ -244,7 +244,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 406,
         internet: 217,
         offering: 500,
-        paid: { rent: true, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
       },
       'ปั้น': {
         rent: 7500,
@@ -293,7 +293,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 484,
         internet: 217,
         offering: 1000,
-        paid: { rent: false, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
       },
       'เรน': {
         rent: 3000,
@@ -326,7 +326,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 510,
         internet: 217,
         offering: 500,
-        paid: { rent: true, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
       },
       'ปั้น': {
         rent: 7500,
@@ -334,7 +334,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 510,
         internet: 217,
         offering: 500,
-        paid: { rent: false, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
       },
       'เรน': {
         rent: 3000,
@@ -408,7 +408,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 349,
         internet: 217,
         offering: 300,
-        paid: { rent: true, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
       },
       'ปั้น': {
         rent: 7500,
@@ -416,7 +416,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 349,
         internet: 217,
         offering: 500,
-        paid: { rent: false, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
       },
       'เรน': {
         rent: 3000,
@@ -432,7 +432,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 0,
         internet: 0,
         offering: 0,
-        paid: { rent: false, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: false, electricity: false, internet: false },
       },
     },
   },
@@ -441,7 +441,13 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
     labelTH: 'พฤศจิกายน 26',
     labelEN: 'Nov 26',
     outgoingActual: { rent: 13500, water: 165, electricity: 1295, internet: 650 },
-    outgoingPaid: { rent: false, water: false, electricity: false, internet: false },
+    outgoingPaid: { rent: false, water: true, electricity: true, internet: false },
+    outgoingDueDates: {
+      rent: '2026-12-05',
+      water: '2026-12-05',
+      electricity: '2026-12-05',
+      internet: '2026-12-05',
+    },
     members: {
       'พี่เอิ้ก': {
         rent: 3000,
@@ -450,6 +456,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         internet: 217,
         offering: 0,
         paid: { rent: true, water: false, electricity: false, internet: false },
+        dueDate: '2026-12-03',
       },
       'ปั้น': {
         rent: 7500,
@@ -458,6 +465,7 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         internet: 217,
         offering: 0,
         paid: { rent: false, water: false, electricity: false, internet: false },
+        dueDate: '2026-12-03',
       },
       'เรน': {
         rent: 3000,
@@ -465,7 +473,8 @@ export const INITIAL_SEED_MONTHS: MonthRecord[] = [
         electricity: 432,
         internet: 217,
         offering: 0,
-        paid: { rent: false, water: false, electricity: false, internet: false },
+        paid: { rent: true, water: true, electricity: true, internet: true },
+        dueDate: '2026-12-03',
       },
     },
   },

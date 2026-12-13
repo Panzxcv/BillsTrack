@@ -46,6 +46,14 @@ export interface MonthRecord {
   outgoingPaid: BillPaidFlags;
   outgoingDueDates?: BillDueDates;
   members: Record<string, MemberRecord>;
+  updatedAt?: string; // ISO timestamp for Firestore sync tracking
+}
+
+export interface AppConfigDoc {
+  roommates: RoommateProfile[];
+  dueDateDefaults: DueDateDefaults;
+  adminEmails: string[];
+  updatedAt: string;
 }
 
 export interface DueDateDefaults {
@@ -93,6 +101,7 @@ export interface FirebaseConfigValues {
   storageBucket: string;
   messagingSenderId: string;
   appId: string;
+  databaseId?: string;
 }
 
 export type SyncMode = 'local' | 'connecting' | 'live' | 'error';
@@ -101,6 +110,9 @@ export interface SyncState {
   mode: SyncMode;
   source: 'none' | 'env' | 'localStorage' | 'default';
   errorMessage?: string;
+  isSyncing?: boolean;
+  fromCache?: boolean;
+  lastSyncedAt?: number;
 }
 
 export interface AuthUserProfile {

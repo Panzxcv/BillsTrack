@@ -48,7 +48,7 @@ export function EditableAmount({
     setDraft(nextRaw);
     const nextNum = parseDraft(nextRaw, value);
     if (nextNum !== value) {
-      // Optimistically update UI state immediately; Firestore field patch is debounced 200ms upstream
+      // Optimistically update UI state immediately; Firestore field patch is debounced 250ms upstream
       onChange(nextNum);
     }
   };

@@ -20,18 +20,13 @@ import { MobileOverviewSummary } from './components/MobileOverviewSummary';
 import { MonthTabs } from './components/MonthTabs';
 import { NewMonthModal } from './components/NewMonthModal';
 import { OutgoingBillsCard } from './components/OutgoingBillsCard';
-import { PinModal } from './components/PinModal';
 import { RoommateCard } from './components/RoommateCard';
 import { RoommateManagerModal } from './components/RoommateManagerModal';
 import { SettingsModal } from './components/SettingsModal';
 import { isCoreMonthId } from './data/seedData';
 import {
-  connectFirebaseAndSubscribe,
   deleteMonthFromFirebase,
-  disconnectFirebaseClient,
-  getActiveFirebaseConfig,
   getActiveProjectId,
-  loadAdminPin,
   loadBrowserReminderPrefs,
   loadLanguage,
   loadLocalAdminEmails,
@@ -43,10 +38,11 @@ import {
   patchMonthFieldsInFirebase,
   pushAllMonthsToFirebase,
   registerOptimisticMonth,
+  resetFirebaseClient,
   saveAdminEmailsToFirebase,
-  saveAdminPin,
   saveBrowserReminderPrefs,
   saveDueDateDefaultsToFirebase,
+  saveFirebaseConfig,
   saveLanguage,
   saveLocalMonths,
   saveMonthToFirebase,
@@ -54,9 +50,12 @@ import {
   saveNotifiedIdsForDate,
   saveRoommatesToFirebase,
   scheduleSaveLocalMonths,
+  setFirebaseWriteErrorHandler,
   signInWithGooglePopup,
   signOutFromGoogle,
   sortMonthsAsc,
+  subscribeToFirebaseSync,
+  syncPendingWithCloud,
   type MonthFieldPatch,
 } from './services/storageSync';
 import type {
@@ -64,6 +63,7 @@ import type {
   BillKey,
   BrowserReminderPrefs,
   DueDateDefaults,
+  FirebaseConfigValues,
   Language,
   MonthRecord,
   ReminderItem,
@@ -110,8 +110,6 @@ export default function App() {
   );
 
   const [lang, setLang] = useState<Language>(() => loadLanguage());
-  const [adminPin, setAdminPin] = useState<string>(() => loadAdminPin());
-  const [isPinAdmin, setIsPinAdmin] = useState<boolean>(false);
   const [roommates, setRoommates] = useState<RoommateProfile[]>(() =>
     loadLocalRoommates()
   );
@@ -144,14 +142,17 @@ export default function App() {
     mode: 'local',
     source: 'none',
   });
+  const [firebaseTrigger, setFirebaseTrigger] = useState(0);
   const monthsRef = useRef(months);
   monthsRef.current = months;
 
   // Modals & Toast
-  const [pinModalOpen, setPinModalOpen] = useState(false);
   const [newMonthModalOpen, setNewMonthModalOpen] = useState(false);
   const [roommateManagerOpen, setRoommateManagerOpen] = useState(false);
-  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsModal, setSettingsModal] = useState<{
+    open: boolean;
+    initialTab: 'firebase' | 'admin';
+  }>({ open: false, initialTab: 'firebase' });
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -161,12 +162,10 @@ export default function App() {
     document.title = t.appTitle;
   }, [t.appTitle]);
 
-  const isGoogleAdmin = useMemo(() => {
+  const isAdmin = useMemo(() => {
     if (!authUser?.email) return false;
     return adminEmails.includes(authUser.email.toLowerCase());
   }, [authUser, adminEmails]);
-
-  const isAdmin = isPinAdmin || isGoogleAdmin;
 
   const notify = useCallback((message: string) => {
     setToastMessage(message);
@@ -178,73 +177,75 @@ export default function App() {
     }, 3000);
   }, []);
 
-  // Optional live Firebase subscription (completely non-blocking if no config exists)
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const lastRemoteToastAtRef = useRef(0);
+
+  // Live multi-device Firebase Firestore subscription (single source of truth; non-blocking localStorage boot)
   useEffect(() => {
     let active = true;
-    let unsubscribe: (() => void) | null = null;
-
-    const { config, source } = getActiveFirebaseConfig();
-    if (!config || source === 'none') {
-      void disconnectFirebaseClient();
-      setSyncState({ mode: 'local', source: 'none' });
-      setAuthUser(null);
-      setSettingsSynced(true);
-      return;
-    }
-
     setSettingsSynced(false);
 
-    void (async () => {
-      const unsub = await connectFirebaseAndSubscribe(
-        config,
-        source,
-        monthsRef.current,
-        (remoteMonths) => {
-          if (!active) return;
-          setMonths(remoteMonths);
-          setSelectedMonthId((prev) =>
-            remoteMonths.some((m) => m.monthId === prev)
-              ? prev
-              : remoteMonths[remoteMonths.length - 1]?.monthId ?? prev
-          );
-        },
-        (nextSync) => {
-          if (!active) return;
-          setSyncState(nextSync);
-        },
-        (nextUser) => {
-          if (!active) return;
-          setAuthUser(nextUser);
-        },
-        (nextEmails, loadedFromCloud) => {
-          if (!active) return;
-          setAdminEmails(nextEmails);
-          if (loadedFromCloud) {
-            setSettingsSynced(true);
-          }
-        },
-        (nextRoommates) => {
-          if (!active) return;
-          setRoommates(nextRoommates);
-        },
-        (nextDueDefaults) => {
-          if (!active) return;
-          setDueDateDefaults(nextDueDefaults);
-        }
-      );
+    setFirebaseWriteErrorHandler((reason) => {
+      if (!active) return;
+      setSyncState((prev) => ({
+        ...prev,
+        mode: 'error',
+        errorMessage: reason,
+        isSyncing: false,
+      }));
+      notify(COPY[langRef.current].syncWriteFailedToast(reason));
+    });
 
-      if (!active && unsub) {
-        unsub();
-      } else {
-        unsubscribe = unsub;
-      }
-    })();
+    const unsubscribe = subscribeToFirebaseSync({
+      localMonthsFallback: monthsRef.current,
+      onMonthsUpdate: (remoteMonths) => {
+        if (!active) return;
+        setMonths(remoteMonths);
+        setSelectedMonthId((prev) =>
+          remoteMonths.some((m) => m.monthId === prev)
+            ? prev
+            : remoteMonths[remoteMonths.length - 1]?.monthId ?? prev
+        );
+      },
+      onSyncStateChange: (nextSync) => {
+        if (!active) return;
+        setSyncState(nextSync);
+      },
+      onAuthUserChange: (nextUser) => {
+        if (!active) return;
+        setAuthUser(nextUser);
+      },
+      onConfigUpdate: ({
+        adminEmails: nextEmails,
+        roommates: nextRoommates,
+        dueDateDefaults: nextDueDefaults,
+        loadedFromCloud,
+      }) => {
+        if (!active) return;
+        setAdminEmails(nextEmails);
+        setRoommates(nextRoommates);
+        setDueDateDefaults(nextDueDefaults);
+        if (loadedFromCloud) {
+          setSettingsSynced(true);
+        }
+      },
+      onRemoteUpdate: () => {
+        if (!active) return;
+        const now = Date.now();
+        if (now - lastRemoteToastAtRef.current >= 4000) {
+          lastRemoteToastAtRef.current = now;
+          notify(COPY[langRef.current].remoteUpdatedToast);
+        }
+      },
+    });
 
     return () => {
       active = false;
-      if (unsubscribe) unsubscribe();
+      setFirebaseWriteErrorHandler(null);
+      unsubscribe();
     };
-  }, []);
+  }, [firebaseTrigger, notify]);
 
   // Auto-claim first Google account as Admin if no Admin Email has been configured yet
   useEffect(() => {
@@ -363,12 +364,12 @@ export default function App() {
       });
       if (patches && patches.length > 0) {
         if (writeMode === 'debounced') {
-          patchMonthFieldsDebounced(updatedMonth.monthId, patches, updatedMonth, 200);
+          patchMonthFieldsDebounced(updatedMonth.monthId, patches, updatedMonth, 250);
         } else {
           void patchMonthFieldsInFirebase(updatedMonth.monthId, patches, updatedMonth);
         }
       } else if (writeMode === 'debounced') {
-        saveMonthToFirebaseDebounced(updatedMonth, 200);
+        saveMonthToFirebaseDebounced(updatedMonth, 250);
       } else {
         void saveMonthToFirebase(updatedMonth);
       }
@@ -380,15 +381,6 @@ export default function App() {
   const handleToggleLang = (nextLang: Language) => {
     setLang(nextLang);
     saveLanguage(nextLang);
-  };
-
-  const handleAdminButtonClick = () => {
-    if (isPinAdmin) {
-      setIsPinAdmin(false);
-      notify(t.pinLockedToast);
-    } else if (!isAdmin) {
-      setPinModalOpen(true);
-    }
   };
 
   const handleGoogleSignIn = async () => {
@@ -426,6 +418,9 @@ export default function App() {
     if (user) {
       setAuthUser(user);
       setAuthError(null);
+      if (syncState.mode === 'error') {
+        setFirebaseTrigger((n) => n + 1);
+      }
       const email = user.email.toLowerCase();
       if (adminEmails.length > 0) {
         if (adminEmails.includes(email)) {
@@ -441,7 +436,6 @@ export default function App() {
     await signOutFromGoogle();
     setAuthUser(null);
     setAuthError(null);
-    setIsPinAdmin(false);
     notify(t.googleAuthSignedOut);
   };
 
@@ -1044,17 +1038,35 @@ export default function App() {
     notify(t.monthDeletedToast(targetLabel));
   };
 
-  const handlePushLocalToFirebase = async () => {
-    const ok = await pushAllMonthsToFirebase(months);
-    if (ok) {
-      notify(t.pushCloudSuccess);
-    }
+  const handleSaveFirebaseConfig = async (config: FirebaseConfigValues) => {
+    if (!isAdmin) return;
+    saveFirebaseConfig(config);
+    await resetFirebaseClient();
+    setAuthError(null);
+    setFirebaseTrigger((n) => n + 1);
+    notify(t.firebaseSavedToast);
   };
 
-  const handleUpdatePin = (newPin: string) => {
-    setAdminPin(newPin);
-    saveAdminPin(newPin);
-    notify(t.pinUpdatedToast);
+  const handleDisconnectFirebase = async () => {
+    if (!isAdmin) return;
+    saveFirebaseConfig(null);
+    await resetFirebaseClient();
+    setAuthUser(null);
+    setAuthError(null);
+    setFirebaseTrigger((n) => n + 1);
+    notify(t.firebaseDisconnectedToast);
+  };
+
+  const handleSyncNow = async () => {
+    if (!isAdmin) return;
+    if (syncState.mode === 'error') {
+      setFirebaseTrigger((n) => n + 1);
+      return;
+    }
+    const ok = await syncPendingWithCloud();
+    if (ok) {
+      notify(t.syncedNowToast);
+    }
   };
 
   const orderedMemberIds = activeMonth
@@ -1078,13 +1090,16 @@ export default function App() {
         lang={lang}
         onToggleLang={handleToggleLang}
         isAdmin={isAdmin}
-        isGoogleAdmin={isGoogleAdmin}
         authUser={authUser}
         authBusy={authBusy}
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleGoogleSignOut}
-        onAdminButtonClick={handleAdminButtonClick}
-        onOpenSettings={() => setSettingsModalOpen(true)}
+        onOpenSettings={(initialTab = 'firebase') =>
+          setSettingsModal({
+            open: true,
+            initialTab: isAdmin ? initialTab : 'admin',
+          })
+        }
         syncState={syncState}
         roommates={roommates}
         reminders={reminders}
@@ -1265,9 +1280,10 @@ export default function App() {
                 </button>
               )}
 
-              {(authError.code === 'auth/unauthorized-domain' ||
-                authError.code === 'auth/operation-not-allowed' ||
-                authError.code === 'auth/configuration-not-found') &&
+              {isAdmin &&
+                (authError.code === 'auth/unauthorized-domain' ||
+                  authError.code === 'auth/operation-not-allowed' ||
+                  authError.code === 'auth/configuration-not-found') &&
                 getActiveProjectId() && (
                   <a
                     href={
@@ -1297,18 +1313,6 @@ export default function App() {
                   <span>{t.openInNewTab}</span>
                 </a>
               )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthError(null);
-                  setPinModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors cursor-pointer"
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>{t.usePinFallback}</span>
-              </button>
             </div>
           </div>
         )}
@@ -1324,13 +1328,24 @@ export default function App() {
                   : t.viewOnlyBanner}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setPinModalOpen(true)}
-              className="text-emerald-400 hover:text-emerald-300 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {t.unlockAdmin}
-            </button>
+            {authUser ? (
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignOut()}
+                className="text-zinc-300 hover:text-zinc-100 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {t.signOut}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={() => void handleGoogleSignIn()}
+                className="text-emerald-400 hover:text-emerald-300 font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {t.signInGoogle}
+              </button>
+            )}
           </div>
         )}
 
@@ -1493,18 +1508,6 @@ export default function App() {
       </main>
 
       {/* Modals */}
-      <PinModal
-        isOpen={pinModalOpen}
-        lang={lang}
-        expectedPin={adminPin}
-        onSuccess={() => {
-          setIsPinAdmin(true);
-          setPinModalOpen(false);
-          notify(t.pinUnlockedToast);
-        }}
-        onClose={() => setPinModalOpen(false)}
-      />
-
       <NewMonthModal
         isOpen={newMonthModalOpen}
         lang={lang}
@@ -1530,10 +1533,10 @@ export default function App() {
       />
 
       <SettingsModal
-        isOpen={settingsModalOpen}
+        isOpen={settingsModal.open}
+        initialTab={settingsModal.initialTab}
         lang={lang}
         isAdmin={isAdmin}
-        currentPin={adminPin}
         adminEmails={adminEmails}
         authUser={authUser}
         roommatesCount={roommates.length}
@@ -1544,9 +1547,10 @@ export default function App() {
         notificationPermission={notificationPermission}
         syncState={syncState}
         months={months}
-        onClose={() => setSettingsModalOpen(false)}
-        onPushLocalToFirebase={handlePushLocalToFirebase}
-        onUpdatePin={handleUpdatePin}
+        onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+        onSaveFirebaseConfig={handleSaveFirebaseConfig}
+        onDisconnectFirebase={handleDisconnectFirebase}
+        onSyncNow={handleSyncNow}
         onSaveAdminEmails={handleSaveAdminEmails}
         onSaveDueDateDefaults={handleSaveDueDateDefaults}
         onApplyDueDefaultsCurrentMonth={handleApplyDueDefaultsCurrentMonth}
@@ -1556,7 +1560,7 @@ export default function App() {
         }
         onToggleBrowserReminders={() => void handleToggleBrowserReminders()}
         onChangeLeadDays={handleChangeLeadDays}
-        onOpenPinPrompt={() => setPinModalOpen(true)}
+        onGoogleSignIn={() => void handleGoogleSignIn()}
         onOpenRoommateManager={() => setRoommateManagerOpen(true)}
         onNotify={notify}
       />

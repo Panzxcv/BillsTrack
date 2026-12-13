@@ -4,20 +4,28 @@ import {
   BellOff,
   BellRing,
   CalendarClock,
+  Check,
   Cloud,
   CloudOff,
   Download,
-  KeyRound,
+  ExternalLink,
+  RefreshCw,
   ShieldCheck,
-  UploadCloud,
+  Sparkles,
+  Unplug,
   Users,
   X,
 } from 'lucide-react';
-import { parseAdminEmailsInput } from '../services/storageSync';
+import {
+  getActiveFirebaseConfig,
+  parseAdminEmailsInput,
+  parseFirebaseConfigText,
+} from '../services/storageSync';
 import type {
   AuthUserProfile,
   BrowserReminderPrefs,
   DueDateDefaults,
+  FirebaseConfigValues,
   Language,
   MonthRecord,
   SyncState,
@@ -28,9 +36,9 @@ import { COPY } from '../utils/i18n';
 
 interface SettingsModalProps {
   isOpen: boolean;
+  initialTab: 'firebase' | 'admin';
   lang: Language;
   isAdmin: boolean;
-  currentPin: string;
   adminEmails: string[];
   authUser: AuthUserProfile | null;
   roommatesCount: number;
@@ -42,8 +50,9 @@ interface SettingsModalProps {
   syncState: SyncState;
   months: MonthRecord[];
   onClose: () => void;
-  onPushLocalToFirebase: () => Promise<void>;
-  onUpdatePin: (newPin: string) => void;
+  onSaveFirebaseConfig: (config: FirebaseConfigValues) => Promise<void>;
+  onDisconnectFirebase: () => Promise<void>;
+  onSyncNow: () => Promise<void>;
   onSaveAdminEmails: (emails: string[]) => void;
   onSaveDueDateDefaults: (defaults: DueDateDefaults) => void;
   onApplyDueDefaultsCurrentMonth: (defaults: DueDateDefaults) => void;
@@ -51,16 +60,26 @@ interface SettingsModalProps {
   onSetAllOutgoingFifthNextMonth: () => void;
   onToggleBrowserReminders: () => void;
   onChangeLeadDays: (days: 1 | 2 | 3) => void;
-  onOpenPinPrompt: () => void;
+  onGoogleSignIn: () => void;
   onOpenRoommateManager: () => void;
   onNotify: (msg: string) => void;
 }
 
+const EMPTY_FIREBASE_FORM: FirebaseConfigValues = {
+  apiKey: '',
+  authDomain: '',
+  projectId: '',
+  storageBucket: '',
+  messagingSenderId: '',
+  appId: '',
+  databaseId: '',
+};
+
 export function SettingsModal({
   isOpen,
+  initialTab,
   lang,
   isAdmin,
-  currentPin,
   adminEmails,
   authUser,
   roommatesCount,
@@ -72,8 +91,9 @@ export function SettingsModal({
   syncState,
   months,
   onClose,
-  onPushLocalToFirebase,
-  onUpdatePin,
+  onSaveFirebaseConfig,
+  onDisconnectFirebase,
+  onSyncNow,
   onSaveAdminEmails,
   onSaveDueDateDefaults,
   onApplyDueDefaultsCurrentMonth,
@@ -81,40 +101,115 @@ export function SettingsModal({
   onSetAllOutgoingFifthNextMonth,
   onToggleBrowserReminders,
   onChangeLeadDays,
-  onOpenPinPrompt,
+  onGoogleSignIn,
   onOpenRoommateManager,
   onNotify,
 }: SettingsModalProps) {
   const t = COPY[lang];
-  const [pushing, setPushing] = useState(false);
+  const [activeTab, setActiveTab] = useState<'firebase' | 'admin'>(initialTab);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [savingFirebase, setSavingFirebase] = useState(false);
+
+  // Firebase config form state
+  const [pasteText, setPasteText] = useState('');
+  const [parseFeedback, setParseFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [firebaseForm, setFirebaseForm] =
+    useState<FirebaseConfigValues>(EMPTY_FIREBASE_FORM);
 
   // Admin Emails whitelist state
   const [adminEmailsText, setAdminEmailsText] = useState('');
   const [adminEmailsError, setAdminEmailsError] = useState('');
-
-  // PIN change state
-  const [oldPinInput, setOldPinInput] = useState('');
-  const [newPinInput, setNewPinInput] = useState('');
-  const [pinError, setPinError] = useState('');
 
   // Due Date Defaults draft state
   const [draftDefaults, setDraftDefaults] = useState<DueDateDefaults>(dueDateDefaults);
 
   useEffect(() => {
     if (isOpen) {
+      setActiveTab(isAdmin ? initialTab : 'admin');
+      if (isAdmin) {
+        const { config } = getActiveFirebaseConfig();
+        setFirebaseForm(
+          config
+            ? {
+                apiKey: config.apiKey || '',
+                authDomain: config.authDomain || '',
+                projectId: config.projectId || '',
+                storageBucket: config.storageBucket || '',
+                messagingSenderId: config.messagingSenderId || '',
+                appId: config.appId || '',
+                databaseId: config.databaseId || '',
+              }
+            : EMPTY_FIREBASE_FORM
+        );
+      } else {
+        setFirebaseForm(EMPTY_FIREBASE_FORM);
+      }
+      setPasteText('');
+      setParseFeedback(null);
       setAdminEmailsText(adminEmails.join(', '));
       setAdminEmailsError('');
-      setOldPinInput('');
-      setNewPinInput('');
-      setPinError('');
       setDraftDefaults({
         roommateDay: dueDateDefaults.roommateDay,
         outgoingDays: { ...dueDateDefaults.outgoingDays },
       });
     }
-  }, [isOpen, adminEmails, dueDateDefaults]);
+  }, [isOpen, isAdmin, initialTab, adminEmails, dueDateDefaults]);
 
   if (!isOpen) return null;
+
+  const handleParseFirebaseText = () => {
+    if (!isAdmin) return;
+    const parsed = parseFirebaseConfigText(pasteText);
+    if (!parsed) {
+      setParseFeedback({ type: 'error', message: t.parseError });
+      return;
+    }
+    setFirebaseForm({
+      ...parsed,
+      databaseId: parsed.databaseId || '',
+    });
+    setParseFeedback({ type: 'success', message: t.parseSuccess });
+  };
+
+  const handleSaveFirebaseSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const databaseId = (firebaseForm.databaseId || '').trim();
+    const cleaned: FirebaseConfigValues = {
+      apiKey: firebaseForm.apiKey.trim(),
+      authDomain:
+        firebaseForm.authDomain.trim() ||
+        (firebaseForm.projectId.trim()
+          ? `${firebaseForm.projectId.trim()}.firebaseapp.com`
+          : ''),
+      projectId: firebaseForm.projectId.trim(),
+      storageBucket: firebaseForm.storageBucket.trim(),
+      messagingSenderId: firebaseForm.messagingSenderId.trim(),
+      appId: firebaseForm.appId.trim(),
+      ...(databaseId ? { databaseId } : {}),
+    };
+    if (!cleaned.apiKey || !cleaned.projectId) {
+      setParseFeedback({ type: 'error', message: t.parseError });
+      return;
+    }
+    setSavingFirebase(true);
+    setParseFeedback(null);
+    await onSaveFirebaseConfig(cleaned);
+    setSavingFirebase(false);
+  };
+
+  const handleDisconnectClick = async () => {
+    if (!isAdmin) return;
+    setSavingFirebase(true);
+    setParseFeedback(null);
+    await onDisconnectFirebase();
+    setFirebaseForm(EMPTY_FIREBASE_FORM);
+    setPasteText('');
+    setSavingFirebase(false);
+  };
 
   const handleAdminEmailsSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,22 +221,6 @@ export function SettingsModal({
     }
     onSaveAdminEmails(emails);
     setAdminEmailsText(emails.join(', '));
-  };
-
-  const handlePinSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setPinError('');
-    if (!isAdmin && oldPinInput !== currentPin) {
-      setPinError(t.pinCurrentWrong);
-      return;
-    }
-    if (!/^\d{4}$/.test(newPinInput)) {
-      setPinError(t.pinInvalidLength);
-      return;
-    }
-    onUpdatePin(newPinInput);
-    setOldPinInput('');
-    setNewPinInput('');
   };
 
   const handleExportJson = () => {
@@ -185,55 +264,311 @@ export function SettingsModal({
           </button>
         </div>
 
+        {/* Tabs (Firebase Sync tab visible to Admin only) */}
+        {isAdmin && (
+          <div className="px-5 pt-3 border-b border-white/[0.08] flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('firebase')}
+              className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                activeTab === 'firebase'
+                  ? 'border-emerald-400 text-emerald-300'
+                  : 'border-transparent text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {t.tabFirebase}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('admin')}
+              className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                activeTab === 'admin'
+                  ? 'border-emerald-400 text-emerald-300'
+                  : 'border-transparent text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {t.tabAdmin}
+            </button>
+          </div>
+        )}
+
         {/* Scrollable Content */}
         <div className="px-5 py-4 overflow-y-auto space-y-5">
-          {/* Cloud Sync Status (config credentials hidden) */}
-          <div
-            className={`rounded-xl px-3.5 py-3 border text-xs flex flex-wrap items-center justify-between gap-2.5 ${
-              syncState.mode === 'live'
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : syncState.mode === 'error'
-                ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                : 'bg-[#0B0E14] border-white/[0.08] text-zinc-300'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              {syncState.mode === 'live' ? (
-                <Cloud className="w-4 h-4 shrink-0" />
-              ) : syncState.mode === 'error' ? (
-                <AlertCircle className="w-4 h-4 shrink-0" />
-              ) : (
-                <CloudOff className="w-4 h-4 shrink-0 text-zinc-400" />
-              )}
-              <span className="font-medium truncate">
-                {syncState.mode === 'live'
-                  ? syncState.source === 'env'
-                    ? t.firebaseStatusEnv
-                    : t.firebaseStatusLive
-                  : syncState.mode === 'error'
-                  ? syncState.errorMessage || t.syncError
-                  : t.firebaseStatusLocal}
-              </span>
-            </div>
-
-            {isAdmin && syncState.mode === 'live' && (
-              <button
-                type="button"
-                disabled={pushing}
-                onClick={async () => {
-                  setPushing(true);
-                  await onPushLocalToFirebase();
-                  setPushing(false);
-                }}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#19202D] border border-white/[0.12] text-[11px] font-medium text-zinc-100 hover:bg-[#222B3B] transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+          {isAdmin && activeTab === 'firebase' ? (
+            <div className="space-y-4">
+              {/* Cloud Sync Status */}
+              <div
+                className={`rounded-xl px-3.5 py-3 border text-xs flex flex-wrap items-center justify-between gap-2.5 ${
+                  syncState.mode === 'live' && !syncState.fromCache
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : syncState.mode === 'error'
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                    : 'bg-[#0B0E14] border-white/[0.08] text-zinc-300'
+                }`}
               >
-                <UploadCloud className="w-3.5 h-3.5 shrink-0" />
-                <span>{t.pushLocalToCloud}</span>
-              </button>
-            )}
-          </div>
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {syncState.mode === 'live' && !syncState.fromCache ? (
+                    <Cloud className="w-4 h-4 shrink-0" />
+                  ) : syncState.mode === 'error' ? (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <CloudOff className="w-4 h-4 shrink-0 text-zinc-400" />
+                  )}
+                  <span className="font-medium break-words min-w-0">
+                    {syncState.mode === 'live'
+                      ? syncState.fromCache
+                        ? t.offlineCached
+                        : syncState.source === 'env'
+                        ? t.firebaseStatusEnv
+                        : t.firebaseStatusLive
+                      : syncState.mode === 'error'
+                      ? syncState.errorMessage || t.syncError
+                      : syncState.mode === 'connecting'
+                      ? t.connecting
+                      : t.firebaseStatusLocal}
+                  </span>
+                </div>
 
-          <div className="space-y-5">
+                {syncState.source !== 'none' && (
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {syncState.mode === 'error' && firebaseForm.projectId.trim() && (
+                      <a
+                        href={`https://console.firebase.google.com/project/${encodeURIComponent(
+                          firebaseForm.projectId.trim()
+                        )}/firestore`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-rose-500/20 border border-rose-400/40 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30 transition-colors shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.openFirebaseConsole}</span>
+                      </a>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={syncingNow}
+                      onClick={async () => {
+                        setSyncingNow(true);
+                        await onSyncNow();
+                        setSyncingNow(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#19202D] border border-white/[0.12] text-[11px] font-medium text-zinc-100 hover:bg-[#222B3B] transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 shrink-0 ${syncingNow ? 'animate-spin' : ''}`}
+                      />
+                      <span>{t.syncNowBtn}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <p className="text-xs text-zinc-400 leading-relaxed">{t.firebaseDesc}</p>
+
+              {/* Paste & Auto-Parse firebaseConfig */}
+              <div className="rounded-xl bg-[#0B0E14] border border-white/[0.07] p-3.5 space-y-2.5">
+                <label className="block text-xs font-medium text-zinc-300">
+                  {t.firebasePasteLabel}
+                </label>
+                <textarea
+                  rows={5}
+                  value={pasteText}
+                  onChange={(e) => {
+                    setPasteText(e.target.value);
+                    setParseFeedback(null);
+                  }}
+                  placeholder={t.firebasePastePlaceholder}
+                  spellCheck={false}
+                  className="w-full rounded-lg bg-[#131822] border border-white/[0.1] p-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handleParseFirebaseText}
+                    disabled={!pasteText.trim()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#19202D] border border-white/[0.1] text-xs font-medium text-zinc-200 hover:bg-[#222B3B] transition-colors cursor-pointer disabled:opacity-45"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{t.parseAndFill}</span>
+                  </button>
+
+                  {parseFeedback && (
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs ${
+                        parseFeedback.type === 'success'
+                          ? 'text-emerald-400'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      {parseFeedback.type === 'success' ? (
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>{parseFeedback.message}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Editable Firebase API Fields */}
+              <form
+                onSubmit={handleSaveFirebaseSubmit}
+                className="rounded-xl bg-[#0B0E14] border border-white/[0.07] p-3.5 space-y-3"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      apiKey <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.apiKey}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({ ...prev, apiKey: e.target.value }))
+                      }
+                      placeholder="AIza..."
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      projectId <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.projectId}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({
+                          ...prev,
+                          projectId: e.target.value,
+                        }))
+                      }
+                      placeholder="my-firebase-project"
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      authDomain
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.authDomain}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({
+                          ...prev,
+                          authDomain: e.target.value,
+                        }))
+                      }
+                      placeholder="my-project.firebaseapp.com"
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      storageBucket
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.storageBucket}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({
+                          ...prev,
+                          storageBucket: e.target.value,
+                        }))
+                      }
+                      placeholder="my-project.firebasestorage.app"
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      messagingSenderId
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.messagingSenderId}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({
+                          ...prev,
+                          messagingSenderId: e.target.value,
+                        }))
+                      }
+                      placeholder="123456789012"
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      appId
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.appId}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({ ...prev, appId: e.target.value }))
+                      }
+                      placeholder="1:123456789012:web:abcdef..."
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                      databaseId{' '}
+                      <span className="text-zinc-500 font-normal">
+                        ({lang === 'th' ? 'ไม่บังคับ — เว้นว่างเพื่อใช้ (default)' : 'optional — leave blank for (default)'})
+                      </span>
+                    </label>
+                    <input
+                      type="text"
+                      value={firebaseForm.databaseId || ''}
+                      onChange={(e) =>
+                        setFirebaseForm((prev) => ({
+                          ...prev,
+                          databaseId: e.target.value,
+                        }))
+                      }
+                      placeholder="(default)"
+                      spellCheck={false}
+                      className="w-full h-9 rounded-lg bg-[#131822] border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={savingFirebase}
+                    className="h-10 px-4 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-semibold hover:bg-emerald-400 transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    <Cloud className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.saveConnectFirebase}</span>
+                  </button>
+
+                  {syncState.source !== 'none' && (
+                    <button
+                      type="button"
+                      disabled={savingFirebase}
+                      onClick={() => void handleDisconnectClick()}
+                      className="h-10 px-3.5 rounded-xl bg-[#19202D] border border-white/[0.1] text-xs font-medium text-zinc-300 hover:text-rose-300 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                    >
+                      <Unplug className="w-3.5 h-3.5 shrink-0" />
+                      <span>{t.disconnectFirebase}</span>
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+          ) : (
+            <div className="space-y-5">
             {/* Roommate Management Shortcut */}
               <div className="rounded-xl bg-[#0B0E14] border border-white/[0.07] p-4 space-y-3">
                 <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
@@ -247,16 +582,18 @@ export function SettingsModal({
                 {!isAdmin ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2.5">
                     <span className="text-xs text-zinc-400">{t.adminRequiredNote}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenPinPrompt();
-                      }}
-                      className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                    >
-                      {t.unlockAdmin}
-                    </button>
+                    {!authUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onGoogleSignIn();
+                        }}
+                        className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                      >
+                        {t.signInGoogle}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <button
@@ -296,16 +633,18 @@ export function SettingsModal({
                 {!isAdmin ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2.5">
                     <span className="text-xs text-zinc-400">{t.adminRequiredNote}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenPinPrompt();
-                      }}
-                      className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                    >
-                      {t.unlockAdmin}
-                    </button>
+                    {!authUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onGoogleSignIn();
+                        }}
+                        className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                      >
+                        {t.signInGoogle}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -332,63 +671,6 @@ export function SettingsModal({
                 )}
               </form>
 
-              {/* Change Admin PIN */}
-              <form
-                onSubmit={handlePinSubmit}
-                className="rounded-xl bg-[#0B0E14] border border-white/[0.07] p-4 space-y-3"
-              >
-                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-                  <KeyRound className="w-4 h-4 text-emerald-400" />
-                  <span>{t.changePinTitle}</span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {!isAdmin && (
-                    <div>
-                      <label className="block text-xs text-zinc-400 mb-1">
-                        {t.currentPinLabel}
-                      </label>
-                      <input
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={4}
-                        value={oldPinInput}
-                        onChange={(e) =>
-                          setOldPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
-                        }
-                        placeholder="••••"
-                        className="w-full h-10 rounded-lg bg-[#131822] border border-white/[0.1] px-3 text-sm font-mono-num text-zinc-100 focus:outline-none focus:border-emerald-500/60"
-                      />
-                    </div>
-                  )}
-                  <div className={isAdmin ? 'sm:col-span-2' : ''}>
-                    <label className="block text-xs text-zinc-400 mb-1">
-                      {t.newPinLabel}
-                    </label>
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={4}
-                      value={newPinInput}
-                      onChange={(e) =>
-                        setNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
-                      }
-                      placeholder="••••"
-                      className="w-full h-10 rounded-lg bg-[#131822] border border-white/[0.1] px-3 text-sm font-mono-num text-zinc-100 focus:outline-none focus:border-emerald-500/60"
-                    />
-                  </div>
-                </div>
-
-                {pinError && <p className="text-xs text-rose-400">{pinError}</p>}
-
-                <button
-                  type="submit"
-                  className="h-10 px-4 rounded-xl bg-[#19202D] border border-white/[0.1] text-xs font-semibold text-zinc-100 hover:bg-[#222B3B] transition-colors cursor-pointer"
-                >
-                  {t.updatePin}
-                </button>
-              </form>
-
               {/* Default Due Dates (Day of Month) */}
               <div className="rounded-xl bg-[#0B0E14] border border-white/[0.07] p-4 space-y-3">
                 <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
@@ -402,16 +684,18 @@ export function SettingsModal({
                 {!isAdmin ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2.5">
                     <span className="text-xs text-zinc-400">{t.adminRequiredNote}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenPinPrompt();
-                      }}
-                      className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                    >
-                      {t.unlockAdmin}
-                    </button>
+                    {!authUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onGoogleSignIn();
+                        }}
+                        className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                      >
+                        {t.signInGoogle}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -600,6 +884,7 @@ export function SettingsModal({
                 </button>
               </div>
             </div>
+          )}
         </div>
       </div>
     </div>

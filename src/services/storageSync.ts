@@ -16,16 +16,22 @@ import {
   collection,
   deleteDoc,
   doc,
+  enableNetwork,
   FieldPath,
+  getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   onSnapshot,
   persistentLocalCache,
   persistentMultipleTabManager,
   setDoc,
+  terminate,
   updateDoc,
+  waitForPendingWrites,
   writeBatch,
   type Firestore,
+  type FirestoreSettings,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -35,6 +41,7 @@ import {
   isCoreMonthId,
 } from '../data/seedData';
 import type {
+  AppConfigDoc,
   AuthUserProfile,
   BrowserReminderPrefs,
   DueDateDefaults,
@@ -44,17 +51,20 @@ import type {
   RoommateProfile,
   SyncState,
 } from '../types';
+import { getDefaultColorForMemberId } from '../utils/accentColors';
 import {
   applyDueDateDefaultsToMonth,
   DEFAULT_BROWSER_REMINDER_PREFS,
   normalizeDueDateDefaults,
 } from '../utils/dueDates';
-import { getDefaultColorForMemberId } from '../utils/accentColors';
+
+// ============================================================================
+// Constants & Schema Paths
+// ============================================================================
 
 export const LS_KEYS = {
   MONTHS: 'bp_rs_months_v1',
   LANGUAGE: 'bp_rs_lang_v1',
-  ADMIN_PIN: 'bp_rs_admin_pin_v1',
   ADMIN_EMAILS: 'bp_rs_admin_emails_v1',
   ROOMMATES: 'bp_rs_roommates_v1',
   DUE_DATE_DEFAULTS: 'bp_rs_due_date_defaults_v1',
@@ -62,9 +72,13 @@ export const LS_KEYS = {
   NOTIFIED_LOG: 'bp_rs_notified_log_v1',
   FIREBASE_CONFIG: 'bp_rs_firebase_config_v1',
   FIREBASE_DISABLED: 'bp_rs_firebase_disabled_v1',
-  RENT_MIGRATED_LOCAL: 'bp_rs_rent_13500_local_v1',
-  RENT_MIGRATED_CLOUD: 'bp_rs_rent_13500_cloud_v1',
 } as const;
+
+export const DEFAULT_ADMIN_EMAILS: readonly string[] = ['panchandej35@gmail.com'];
+
+const MONTHS_COLLECTION = 'months';
+const CONFIG_COLLECTION = 'config';
+const CONFIG_DOC_ID = 'app';
 
 export const DEFAULT_FIREBASE_CONFIG: FirebaseConfigValues = {
   apiKey: 'AIzaSyBWU8AhXIdPm4U9HEM_RLhSix9CawcI4eY',
@@ -73,155 +87,283 @@ export const DEFAULT_FIREBASE_CONFIG: FirebaseConfigValues = {
   storageBucket: 'gen-lang-client-0067716366.firebasestorage.app',
   messagingSenderId: '1028426341683',
   appId: '1:1028426341683:web:847105c38d513317a83246',
+  databaseId: 'billtracker',
 };
 
-export const DEFAULT_ADMIN_PIN = '1234';
-const FIREBASE_APP_NAME = 'bp-rs-tracker-app';
+// ============================================================================
+// Pure Normalizers & Local Cache Helpers
+// ============================================================================
 
-let cachedCoreMonthIds: string[] | null = null;
-function getCoreMonthIds(): string[] {
-  if (!cachedCoreMonthIds) {
-    cachedCoreMonthIds = cloneSeedMonths().map((m) => m.monthId);
-  }
-  return cachedCoreMonthIds;
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function sortMonthsAsc(months: MonthRecord[]): MonthRecord[] {
+  return [...months].sort((a, b) => a.monthId.localeCompare(b.monthId));
 }
 
-export function mergeWithCoreMonths(months: MonthRecord[]): {
-  merged: MonthRecord[];
-  missingCoreMonths: MonthRecord[];
+export function normalizeEmailList(rawEmails: string[]): string[] {
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of rawEmails) {
+    const normalized = String(item || '').trim().toLowerCase();
+    if (normalized && SIMPLE_EMAIL_RE.test(normalized) && !seen.has(normalized)) {
+      seen.add(normalized);
+      clean.push(normalized);
+    }
+  }
+  return clean;
+}
+
+export function parseAdminEmailsInput(input: string): {
+  emails: string[];
+  invalidEntries: string[];
 } {
-  const byId = new Map<string, MonthRecord>();
-  for (const m of months) {
-    byId.set(m.monthId, m);
-  }
+  const tokens = input
+    .split(/[\n,;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
 
-  // Fast-path: check if every core month ID already exists before cloning seed data
-  const coreIds = getCoreMonthIds();
-  let hasMissing = false;
-  for (const id of coreIds) {
-    if (!byId.has(id)) {
-      hasMissing = true;
-      break;
-    }
-  }
+  const emails: string[] = [];
+  const invalidEntries: string[] = [];
+  const seen = new Set<string>();
 
-  const missingCoreMonths: MonthRecord[] = [];
-  if (hasMissing) {
-    for (const coreMonth of cloneSeedMonths()) {
-      if (!byId.has(coreMonth.monthId)) {
-        byId.set(coreMonth.monthId, coreMonth);
-        missingCoreMonths.push(coreMonth);
+  for (const token of tokens) {
+    if (SIMPLE_EMAIL_RE.test(token)) {
+      if (!seen.has(token)) {
+        seen.add(token);
+        emails.push(token);
       }
+    } else {
+      invalidEntries.push(token);
     }
   }
 
+  return { emails, invalidEntries };
+}
+
+export function normalizeRoommatesList(raw: unknown): RoommateProfile[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const clean: RoommateProfile[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<RoommateProfile>;
+    const id = String(rec.id || '').trim();
+    const labelTH = String(rec.labelTH || id).trim();
+    const labelEN = String(rec.labelEN || labelTH).trim();
+    if (!id || !labelTH || seen.has(id)) continue;
+    seen.add(id);
+
+    const normalizedEN = id === 'ปั้น' && labelEN === 'Pun' ? 'Pan' : labelEN;
+    const parsedRent = Number(rec.defaultRent);
+    const defaultRent =
+      Number.isFinite(parsedRent) && parsedRent >= 0 ? Math.round(parsedRent) : 0;
+
+    const rawColor =
+      typeof rec.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(rec.color.trim())
+        ? rec.color.trim().toUpperCase()
+        : getDefaultColorForMemberId(id);
+
+    clean.push({
+      id,
+      labelTH,
+      labelEN: normalizedEN,
+      defaultRent,
+      splitsUtilities: Boolean(rec.splitsUtilities),
+      color: rawColor,
+    });
+  }
+
+  return clean;
+}
+
+function sanitizePhotoUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  return trimmed.startsWith('https://') ? trimmed : null;
+}
+
+/**
+ * Strips undefined/transient fields and ensures every MonthRecord written to
+ * Firestore adheres to the lean `months/{monthId}` schema.
+ */
+export function normalizeMonthForFirestore(
+  month: MonthRecord,
+  defaults: DueDateDefaults = loadLocalDueDateDefaults()
+): MonthRecord {
+  const withDue = applyDueDateDefaultsToMonth(month, defaults, {
+    overwriteExisting: false,
+  });
   return {
-    merged: sortMonthsAsc(Array.from(byId.values())),
-    missingCoreMonths,
+    monthId: withDue.monthId,
+    labelTH: withDue.labelTH,
+    labelEN: withDue.labelEN,
+    outgoingActual: {
+      rent: Number(withDue.outgoingActual.rent) || 0,
+      water: Number(withDue.outgoingActual.water) || 0,
+      electricity: Number(withDue.outgoingActual.electricity) || 0,
+      internet: Number(withDue.outgoingActual.internet) || 0,
+    },
+    outgoingPaid: {
+      rent: Boolean(withDue.outgoingPaid?.rent),
+      water: Boolean(withDue.outgoingPaid?.water),
+      electricity: Boolean(withDue.outgoingPaid?.electricity),
+      internet: Boolean(withDue.outgoingPaid?.internet),
+    },
+    outgoingDueDates: {
+      rent: withDue.outgoingDueDates?.rent ?? '',
+      water: withDue.outgoingDueDates?.water ?? '',
+      electricity: withDue.outgoingDueDates?.electricity ?? '',
+      internet: withDue.outgoingDueDates?.internet ?? '',
+    },
+    members: withDue.members,
+    updatedAt: new Date().toISOString(),
   };
 }
 
-function normalizeRentToFixed(months: MonthRecord[]): {
-  normalized: MonthRecord[];
-  changedMonths: MonthRecord[];
-} {
-  const changedMonths: MonthRecord[] = [];
-  const normalized = months.map((m) => {
-    if (m.outgoingActual.rent !== FIXED_OUTGOING_RENT) {
-      const updated: MonthRecord = {
-        ...m,
-        outgoingActual: {
-          ...m.outgoingActual,
-          rent: FIXED_OUTGOING_RENT,
-        },
-      };
-      changedMonths.push(updated);
-      return updated;
+function parseMonthDoc(
+  docId: string,
+  data: Partial<MonthRecord>,
+  defaults: DueDateDefaults
+): MonthRecord | null {
+  if (!data || !data.outgoingActual || !data.members) return null;
+  const monthId = data.monthId || docId;
+  const base: MonthRecord = {
+    monthId,
+    labelTH: data.labelTH || docId,
+    labelEN: data.labelEN || docId,
+    outgoingActual: {
+      rent: Number(data.outgoingActual.rent) || 0,
+      water: Number(data.outgoingActual.water) || 0,
+      electricity: Number(data.outgoingActual.electricity) || 0,
+      internet: Number(data.outgoingActual.internet) || 0,
+    },
+    outgoingPaid: {
+      rent: Boolean(data.outgoingPaid?.rent),
+      water: Boolean(data.outgoingPaid?.water),
+      electricity: Boolean(data.outgoingPaid?.electricity),
+      internet: Boolean(data.outgoingPaid?.internet),
+    },
+    ...(data.outgoingDueDates ? { outgoingDueDates: { ...data.outgoingDueDates } } : {}),
+    members: data.members,
+    ...(typeof data.updatedAt === 'string' ? { updatedAt: data.updatedAt } : {}),
+  };
+
+  const missingDue =
+    !base.outgoingDueDates ||
+    base.outgoingDueDates.rent === undefined ||
+    base.outgoingDueDates.water === undefined ||
+    base.outgoingDueDates.electricity === undefined ||
+    base.outgoingDueDates.internet === undefined ||
+    Object.values(base.members).some((m) => m.dueDate === undefined);
+
+  return missingDue
+    ? applyDueDateDefaultsToMonth(base, defaults, { overwriteExisting: false })
+    : base;
+}
+
+/**
+ * Content fingerprint excluding `updatedAt` so server timestamp echoes from our
+ * own writes do not cause redundant React re-renders or false remote toasts.
+ */
+function monthContentSignature(month: MonthRecord): string {
+  const { updatedAt: _ignored, ...content } = month;
+  return JSON.stringify(content);
+}
+
+// Cached core seed lookup (avoids deep-cloning seed months on every snapshot)
+let cachedSeedMonthsMap: Map<string, MonthRecord> | null = null;
+function getSeedMonthsMap(): Map<string, MonthRecord> {
+  if (!cachedSeedMonthsMap) {
+    cachedSeedMonthsMap = new Map();
+    for (const m of cloneSeedMonths()) {
+      cachedSeedMonthsMap.set(m.monthId, m);
     }
-    return m;
-  });
-  return { normalized, changedMonths };
-}
-
-function hasMigratedFlag(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === 'true';
-  } catch {
-    return false;
   }
+  return cachedSeedMonthsMap;
 }
 
-function setMigratedFlag(key: string): void {
+export function buildDefaultAppConfig(): AppConfigDoc {
+  return {
+    roommates: cloneDefaultRoommates(),
+    dueDateDefaults: normalizeDueDateDefaults(null),
+    adminEmails: [...DEFAULT_ADMIN_EMAILS],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+// ============================================================================
+// Immediate Non-Blocking localStorage Persistence
+// ============================================================================
+
+let cachedDueDateDefaults: DueDateDefaults | null = null;
+let scheduledLocalMonths: MonthRecord[] | null = null;
+let localMonthsSaveTimer: number | null = null;
+
+export function loadLocalDueDateDefaults(): DueDateDefaults {
+  if (cachedDueDateDefaults) return cachedDueDateDefaults;
   try {
-    localStorage.setItem(key, 'true');
+    const raw = localStorage.getItem(LS_KEYS.DUE_DATE_DEFAULTS);
+    if (raw) {
+      cachedDueDateDefaults = normalizeDueDateDefaults(JSON.parse(raw));
+      return cachedDueDateDefaults;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  cachedDueDateDefaults = normalizeDueDateDefaults(null);
+  return cachedDueDateDefaults;
+}
+
+export function saveLocalDueDateDefaults(defaults: DueDateDefaults): void {
+  const normalized = normalizeDueDateDefaults(defaults);
+  cachedDueDateDefaults = normalized;
+  try {
+    localStorage.setItem(LS_KEYS.DUE_DATE_DEFAULTS, JSON.stringify(normalized));
   } catch {
     // Ignore
   }
-}
-
-function ensureMonthDueDates(
-  months: MonthRecord[],
-  defaults: DueDateDefaults
-): { updated: MonthRecord[]; didBackfill: boolean } {
-  let didBackfill = false;
-  const updated = months.map((m) => {
-    const missingOutgoing =
-      !m.outgoingDueDates ||
-      m.outgoingDueDates.rent === undefined ||
-      m.outgoingDueDates.water === undefined ||
-      m.outgoingDueDates.electricity === undefined ||
-      m.outgoingDueDates.internet === undefined;
-    const missingMemberDue = Object.values(m.members).some(
-      (mem) => mem.dueDate === undefined
-    );
-    if (missingOutgoing || missingMemberDue) {
-      didBackfill = true;
-      return applyDueDateDefaultsToMonth(m, defaults, { overwriteExisting: false });
-    }
-    return m;
-  });
-  return { updated, didBackfill };
 }
 
 export function loadLocalMonths(): MonthRecord[] {
   const defaults = loadLocalDueDateDefaults();
   try {
     const raw = localStorage.getItem(LS_KEYS.MONTHS);
-    if (!raw) {
-      const seeded = cloneSeedMonths();
-      saveLocalMonths(seeded);
-      setMigratedFlag(LS_KEYS.RENT_MIGRATED_LOCAL);
-      return seeded;
-    }
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      const { merged, missingCoreMonths } = mergeWithCoreMonths(parsed);
-      const { updated: withDueDates, didBackfill } = ensureMonthDueDates(merged, defaults);
-      const needsRentMigration = !hasMigratedFlag(LS_KEYS.RENT_MIGRATED_LOCAL);
-      if (needsRentMigration) {
-        const { normalized, changedMonths } = normalizeRentToFixed(withDueDates);
-        if (missingCoreMonths.length > 0 || changedMonths.length > 0 || didBackfill) {
-          saveLocalMonths(normalized);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const byId = new Map<string, MonthRecord>();
+        for (const item of parsed as Partial<MonthRecord>[]) {
+          if (!item?.monthId) continue;
+          const clean = parseMonthDoc(item.monthId, item, defaults);
+          if (clean) byId.set(clean.monthId, clean);
         }
-        setMigratedFlag(LS_KEYS.RENT_MIGRATED_LOCAL);
-        return normalized;
+        // Guarantee core months (Feb-Nov 2026) are always present locally
+        let addedMissingCore = false;
+        for (const [id, core] of getSeedMonthsMap().entries()) {
+          if (!byId.has(id)) {
+            byId.set(
+              id,
+              applyDueDateDefaultsToMonth(core, defaults, { overwriteExisting: false })
+            );
+            addedMissingCore = true;
+          }
+        }
+        const sorted = sortMonthsAsc(Array.from(byId.values()));
+        if (addedMissingCore) {
+          saveLocalMonths(sorted);
+        }
+        return sorted;
       }
-      if (missingCoreMonths.length > 0 || didBackfill) {
-        saveLocalMonths(withDueDates);
-      }
-      return withDueDates;
     }
   } catch {
     // Fall back safely to seed data if storage is corrupted or unavailable
   }
+
   const seeded = cloneSeedMonths();
   saveLocalMonths(seeded);
-  setMigratedFlag(LS_KEYS.RENT_MIGRATED_LOCAL);
   return seeded;
 }
-
-let scheduledLocalMonths: MonthRecord[] | null = null;
-let localMonthsSaveTimer: number | null = null;
 
 export function saveLocalMonths(months: MonthRecord[]): void {
   if (localMonthsSaveTimer !== null) {
@@ -271,10 +413,6 @@ export function flushScheduledLocalSave(): void {
   }
 }
 
-export function sortMonthsAsc(months: MonthRecord[]): MonthRecord[] {
-  return [...months].sort((a, b) => a.monthId.localeCompare(b.monthId));
-}
-
 export function loadLanguage(): Language {
   try {
     const stored = localStorage.getItem(LS_KEYS.LANGUAGE);
@@ -293,78 +431,20 @@ export function saveLanguage(lang: Language): void {
   }
 }
 
-export function loadAdminPin(): string {
-  try {
-    const stored = localStorage.getItem(LS_KEYS.ADMIN_PIN);
-    if (stored && /^\d{4}$/.test(stored)) return stored;
-  } catch {
-    // Ignore
-  }
-  return DEFAULT_ADMIN_PIN;
-}
-
-export function saveAdminPin(pin: string): void {
-  try {
-    localStorage.setItem(LS_KEYS.ADMIN_PIN, pin);
-  } catch {
-    // Ignore
-  }
-}
-
-const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-export function normalizeEmailList(rawEmails: string[]): string[] {
-  const seen = new Set<string>();
-  const clean: string[] = [];
-  for (const item of rawEmails) {
-    const normalized = String(item || '').trim().toLowerCase();
-    if (normalized && SIMPLE_EMAIL_RE.test(normalized) && !seen.has(normalized)) {
-      seen.add(normalized);
-      clean.push(normalized);
-    }
-  }
-  return clean;
-}
-
-export function parseAdminEmailsInput(input: string): {
-  emails: string[];
-  invalidEntries: string[];
-} {
-  const tokens = input
-    .split(/[\n,;]+/)
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  const emails: string[] = [];
-  const invalidEntries: string[] = [];
-  const seen = new Set<string>();
-
-  for (const token of tokens) {
-    if (SIMPLE_EMAIL_RE.test(token)) {
-      if (!seen.has(token)) {
-        seen.add(token);
-        emails.push(token);
-      }
-    } else {
-      invalidEntries.push(token);
-    }
-  }
-
-  return { emails, invalidEntries };
-}
-
 export function loadLocalAdminEmails(): string[] {
   try {
     const raw = localStorage.getItem(LS_KEYS.ADMIN_EMAILS);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return normalizeEmailList(parsed);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const clean = normalizeEmailList(parsed);
+        if (clean.length > 0) return clean;
+      }
     }
   } catch {
     // Ignore
   }
-  return [];
+  return [...DEFAULT_ADMIN_EMAILS];
 }
 
 export function saveLocalAdminEmails(emails: string[]): void {
@@ -375,54 +455,13 @@ export function saveLocalAdminEmails(emails: string[]): void {
   }
 }
 
-export function normalizeRoommatesList(raw: unknown): RoommateProfile[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const clean: RoommateProfile[] = [];
-
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Partial<RoommateProfile>;
-    const id = String(rec.id || '').trim();
-    const labelTH = String(rec.labelTH || id).trim();
-    const labelEN = String(rec.labelEN || labelTH).trim();
-    if (!id || !labelTH || seen.has(id)) continue;
-    seen.add(id);
-
-    // Keep default rename of Pun -> Pan consistent if legacy value appears
-    const normalizedEN = id === 'ปั้น' && labelEN === 'Pun' ? 'Pan' : labelEN;
-    const parsedRent = Number(rec.defaultRent);
-    const defaultRent =
-      Number.isFinite(parsedRent) && parsedRent >= 0 ? Math.round(parsedRent) : 0;
-
-    const rawColor =
-      typeof rec.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(rec.color.trim())
-        ? rec.color.trim().toUpperCase()
-        : getDefaultColorForMemberId(id);
-
-    clean.push({
-      id,
-      labelTH,
-      labelEN: normalizedEN,
-      defaultRent,
-      splitsUtilities: Boolean(rec.splitsUtilities),
-      color: rawColor,
-    });
-  }
-
-  return clean;
-}
-
 export function loadLocalRoommates(): RoommateProfile[] {
   try {
     const raw = localStorage.getItem(LS_KEYS.ROOMMATES);
-    if (!raw) {
-      const defaults = cloneDefaultRoommates();
-      saveLocalRoommates(defaults);
-      return defaults;
+    if (raw) {
+      const parsed = normalizeRoommatesList(JSON.parse(raw));
+      if (parsed.length > 0) return parsed;
     }
-    const parsed = normalizeRoommatesList(JSON.parse(raw));
-    if (parsed.length > 0) return parsed;
   } catch {
     // Fall back safely to defaults
   }
@@ -433,35 +472,10 @@ export function loadLocalRoommates(): RoommateProfile[] {
 
 export function saveLocalRoommates(roommates: RoommateProfile[]): void {
   try {
-    const clean = normalizeRoommatesList(roommates);
-    localStorage.setItem(LS_KEYS.ROOMMATES, JSON.stringify(clean));
-  } catch {
-    // Ignore
-  }
-}
-
-let cachedDueDateDefaults: DueDateDefaults | null = null;
-
-export function loadLocalDueDateDefaults(): DueDateDefaults {
-  if (cachedDueDateDefaults) return cachedDueDateDefaults;
-  try {
-    const raw = localStorage.getItem(LS_KEYS.DUE_DATE_DEFAULTS);
-    if (raw) {
-      cachedDueDateDefaults = normalizeDueDateDefaults(JSON.parse(raw));
-      return cachedDueDateDefaults;
-    }
-  } catch {
-    // Ignore
-  }
-  cachedDueDateDefaults = normalizeDueDateDefaults(null);
-  return cachedDueDateDefaults;
-}
-
-export function saveLocalDueDateDefaults(defaults: DueDateDefaults): void {
-  const normalized = normalizeDueDateDefaults(defaults);
-  cachedDueDateDefaults = normalized;
-  try {
-    localStorage.setItem(LS_KEYS.DUE_DATE_DEFAULTS, JSON.stringify(normalized));
+    localStorage.setItem(
+      LS_KEYS.ROOMMATES,
+      JSON.stringify(normalizeRoommatesList(roommates))
+    );
   } catch {
     // Ignore
   }
@@ -472,13 +486,11 @@ export function loadBrowserReminderPrefs(): BrowserReminderPrefs {
     const raw = localStorage.getItem(LS_KEYS.BROWSER_REMINDERS);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<BrowserReminderPrefs>;
-      const lead = parsed.leadDays === 1 || parsed.leadDays === 2 || parsed.leadDays === 3
-        ? parsed.leadDays
-        : DEFAULT_BROWSER_REMINDER_PREFS.leadDays;
-      return {
-        enabled: Boolean(parsed.enabled),
-        leadDays: lead,
-      };
+      const lead =
+        parsed.leadDays === 1 || parsed.leadDays === 2 || parsed.leadDays === 3
+          ? parsed.leadDays
+          : DEFAULT_BROWSER_REMINDER_PREFS.leadDays;
+      return { enabled: Boolean(parsed.enabled), leadDays: lead };
     }
   } catch {
     // Ignore
@@ -519,14 +531,9 @@ export function saveNotifiedIdsForDate(todayIso: string, ids: Set<string>): void
   }
 }
 
-function sanitizePhotoUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-  if (trimmed.startsWith('https://')) {
-    return trimmed;
-  }
-  return null;
-}
+// ============================================================================
+// Clean Firebase Singleton Initialization (Default App + Persistent Cache)
+// ============================================================================
 
 export function getEnvFirebaseConfig(): FirebaseConfigValues | null {
   try {
@@ -534,6 +541,10 @@ export function getEnvFirebaseConfig(): FirebaseConfigValues | null {
     const apiKey = env.VITE_FIREBASE_API_KEY?.trim() || '';
     const projectId = env.VITE_FIREBASE_PROJECT_ID?.trim() || '';
     if (!apiKey || !projectId) return null;
+    const databaseId =
+      env.VITE_FIREBASE_DATABASE_ID?.trim() ||
+      env.VITE_FIRESTORE_DATABASE_ID?.trim() ||
+      '';
     return {
       apiKey,
       authDomain: env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || `${projectId}.firebaseapp.com`,
@@ -541,6 +552,7 @@ export function getEnvFirebaseConfig(): FirebaseConfigValues | null {
       storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || `${projectId}.appspot.com`,
       messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || '',
       appId: env.VITE_FIREBASE_APP_ID?.trim() || '',
+      ...(databaseId ? { databaseId } : {}),
     };
   } catch {
     return null;
@@ -551,8 +563,15 @@ export function loadSavedFirebaseConfig(): FirebaseConfigValues | null {
   try {
     const raw = localStorage.getItem(LS_KEYS.FIREBASE_CONFIG);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<FirebaseConfigValues>;
+    const parsed = JSON.parse(raw) as Partial<FirebaseConfigValues> & {
+      firestoreDatabaseId?: string;
+    };
     if (parsed.apiKey?.trim() && parsed.projectId?.trim()) {
+      const databaseId = (
+        parsed.databaseId ||
+        parsed.firestoreDatabaseId ||
+        ''
+      ).trim();
       return {
         apiKey: parsed.apiKey.trim(),
         authDomain: parsed.authDomain?.trim() || '',
@@ -560,6 +579,7 @@ export function loadSavedFirebaseConfig(): FirebaseConfigValues | null {
         storageBucket: parsed.storageBucket?.trim() || '',
         messagingSenderId: parsed.messagingSenderId?.trim() || '',
         appId: parsed.appId?.trim() || '',
+        ...(databaseId ? { databaseId } : {}),
       };
     }
   } catch {
@@ -612,10 +632,12 @@ export function parseFirebaseConfigText(input: string): FirebaseConfigValues | n
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // 1. Try direct JSON parse first
   try {
     const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object' && parsed.apiKey && parsed.projectId) {
+      const databaseId = String(
+        parsed.databaseId || parsed.firestoreDatabaseId || ''
+      ).trim();
       return {
         apiKey: String(parsed.apiKey).trim(),
         authDomain: String(parsed.authDomain || '').trim(),
@@ -623,13 +645,13 @@ export function parseFirebaseConfigText(input: string): FirebaseConfigValues | n
         storageBucket: String(parsed.storageBucket || '').trim(),
         messagingSenderId: String(parsed.messagingSenderId || '').trim(),
         appId: String(parsed.appId || '').trim(),
+        ...(databaseId ? { databaseId } : {}),
       };
     }
   } catch {
-    // Fall through to regex extraction for JS object literals
+    // Fall through to JS object literal extraction
   }
 
-  // 2. Regex extraction for JS object literals with single/double/unquoted keys
   const extractField = (key: string): string => {
     const pattern = new RegExp(`["']?${key}["']?\\s*:\\s*["'\`]([^"'\`]+)["'\`]`, 'i');
     const match = trimmed.match(pattern);
@@ -640,6 +662,9 @@ export function parseFirebaseConfigText(input: string): FirebaseConfigValues | n
   const projectId = extractField('projectId');
   if (!apiKey || !projectId) return null;
 
+  const databaseId =
+    extractField('databaseId') || extractField('firestoreDatabaseId');
+
   return {
     apiKey,
     authDomain: extractField('authDomain'),
@@ -647,35 +672,69 @@ export function parseFirebaseConfigText(input: string): FirebaseConfigValues | n
     storageBucket: extractField('storageBucket'),
     messagingSenderId: extractField('messagingSenderId'),
     appId: extractField('appId'),
+    ...(databaseId ? { databaseId } : {}),
   };
 }
 
-let activeApp: FirebaseApp | null = null;
-let activeDb: Firestore | null = null;
-let activeAuth: Auth | null = null;
-let activeConfigKey: string | null = null;
-let activeInitPromise: Promise<{ app: FirebaseApp; db: Firestore; auth: Auth | null }> | null =
-  null;
-let activeInitKey: string | null = null;
-let connectSeq = 0;
-
-function getConfigKey(config: FirebaseConfigValues): string {
-  return JSON.stringify({
-    apiKey: config.apiKey,
-    authDomain: config.authDomain || `${config.projectId}.firebaseapp.com`,
-    projectId: config.projectId,
-    storageBucket: config.storageBucket,
-    messagingSenderId: config.messagingSenderId,
-    appId: config.appId,
-  });
-}
-
 export function getActiveProjectId(): string | null {
-  const { config } = getActiveFirebaseConfig();
-  return config?.projectId ?? null;
+  return getActiveFirebaseConfig().config?.projectId ?? null;
 }
 
-function initSafeAuth(app: FirebaseApp): Auth | null {
+let singletonApp: FirebaseApp | null = null;
+let singletonDb: Firestore | null = null;
+let singletonAuth: Auth | null = null;
+let activeSubscriptionTeardown: (() => void) | null = null;
+let appGeneration = 0;
+let useForcedLongPolling = false;
+
+function normalizeDatabaseId(raw?: string): string | undefined {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed === '(default)') return undefined;
+  return trimmed;
+}
+
+function initFirestoreSingleton(
+  app: FirebaseApp,
+  databaseId?: string,
+  forceLongPolling = false
+): Firestore {
+  const dbId = normalizeDatabaseId(databaseId);
+  const transportSettings: FirestoreSettings = forceLongPolling
+    ? {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      }
+    : {
+        experimentalAutoDetectLongPolling: true,
+        ignoreUndefinedProperties: true,
+      };
+
+  try {
+    const persistentSettings: FirestoreSettings = {
+      ...transportSettings,
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    };
+    return dbId
+      ? initializeFirestore(app, persistentSettings, dbId)
+      : initializeFirestore(app, persistentSettings);
+  } catch {
+    try {
+      const memorySettings: FirestoreSettings = {
+        ...transportSettings,
+        localCache: memoryLocalCache(),
+      };
+      return dbId
+        ? initializeFirestore(app, memorySettings, dbId)
+        : initializeFirestore(app, memorySettings);
+    } catch {
+      return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    }
+  }
+}
+
+function initAuthSingleton(app: FirebaseApp): Auth | null {
   try {
     return initializeAuth(app, {
       persistence: [
@@ -694,127 +753,139 @@ function initSafeAuth(app: FirebaseApp): Auth | null {
   }
 }
 
-function initSafeFirestore(app: FirebaseApp): Firestore {
-  try {
-    return initializeFirestore(app, {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
-      ignoreUndefinedProperties: true,
-    });
-  } catch {
-    return getFirestore(app);
-  }
-}
-
-async function ensureFirebaseApp(config: FirebaseConfigValues): Promise<{
+function getFirebaseServices(): {
   app: FirebaseApp;
   db: Firestore;
   auth: Auth | null;
-}> {
-  const nextKey = getConfigKey(config);
-  if (activeApp && activeDb && activeConfigKey === nextKey) {
-    if (!activeAuth) {
-      activeAuth = initSafeAuth(activeApp);
+} | null {
+  const { config } = getActiveFirebaseConfig();
+  if (!config) return null;
+
+  if (singletonApp && singletonDb) {
+    if (!singletonAuth) {
+      singletonAuth = initAuthSingleton(singletonApp);
     }
-    return { app: activeApp, db: activeDb, auth: activeAuth };
+    return { app: singletonApp, db: singletonDb, auth: singletonAuth };
   }
 
-  // Reuse any in-flight warm-up promise for the exact same config
-  if (activeInitPromise && activeInitKey === nextKey) {
-    return activeInitPromise;
+  const authDomain = config.authDomain?.trim() || `${config.projectId}.firebaseapp.com`;
+  const appName = appGeneration === 0 ? '[DEFAULT]' : `billstrack-${appGeneration}`;
+  const existing = getApps().find((a) => a.name === appName);
+
+  const firebaseOptions = {
+    apiKey: config.apiKey,
+    authDomain,
+    projectId: config.projectId,
+    storageBucket: config.storageBucket || undefined,
+    messagingSenderId: config.messagingSenderId || undefined,
+    appId: config.appId || undefined,
+  };
+
+  const app =
+    existing ??
+    (appGeneration === 0
+      ? initializeApp(firebaseOptions)
+      : initializeApp(firebaseOptions, appName));
+
+  const db = initFirestoreSingleton(app, config.databaseId, useForcedLongPolling);
+  const auth = initAuthSingleton(app);
+
+  singletonApp = app;
+  singletonDb = db;
+  singletonAuth = auth;
+
+  return { app, db, auth };
+}
+
+/**
+ * Cleanly resets the active Firebase client when the user updates or disconnects
+ * their custom firebaseConfig in Settings. Unsubscribes active listeners and
+ * terminates Firestore BEFORE deleting the app so IndexedDB locks never stall.
+ */
+export async function resetFirebaseClient(options?: {
+  forceLongPolling?: boolean;
+}): Promise<void> {
+  if (activeSubscriptionTeardown) {
+    try {
+      activeSubscriptionTeardown();
+    } catch {
+      // Ignore listener teardown errors
+    }
+    activeSubscriptionTeardown = null;
   }
 
-  const initWork = (async () => {
-    const existingApp =
-      activeApp || getApps().find((a) => a.name === FIREBASE_APP_NAME) || null;
-    if (existingApp) {
-      await disconnectFirebaseClient();
+  clearAllPendingDebouncedWrites();
+  useForcedLongPolling = Boolean(options?.forceLongPolling);
+
+  const dbToTerminate = singletonDb;
+  const appToDelete = singletonApp;
+  singletonDb = null;
+  singletonAuth = null;
+  singletonApp = null;
+  appGeneration += 1;
+
+  if (dbToTerminate) {
+    try {
+      await terminate(dbToTerminate);
+    } catch {
+      // Ignore terminate errors if already shut down
     }
+  }
 
-    const authDomain = config.authDomain?.trim() || `${config.projectId}.firebaseapp.com`;
-    const app = initializeApp(
-      {
-        apiKey: config.apiKey,
-        authDomain,
-        projectId: config.projectId,
-        storageBucket: config.storageBucket || undefined,
-        messagingSenderId: config.messagingSenderId || undefined,
-        appId: config.appId || undefined,
-      },
-      FIREBASE_APP_NAME
-    );
-
-    // Initialize Firestore first so IndexedDB cache & network stream start immediately
-    const db = initSafeFirestore(app);
-    const auth = initSafeAuth(app);
-
-    activeApp = app;
-    activeDb = db;
-    activeAuth = auth;
-    activeConfigKey = nextKey;
-
-    return { app, db, auth };
-  })();
-
-  activeInitPromise = initWork;
-  activeInitKey = nextKey;
-
-  try {
-    return await initWork;
-  } finally {
-    if (activeInitPromise === initWork) {
-      activeInitPromise = null;
-      activeInitKey = null;
+  if (appToDelete) {
+    try {
+      await deleteApp(appToDelete);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  for (const app of getApps()) {
+    try {
+      await deleteApp(app);
+    } catch {
+      // Ignore cleanup errors
     }
   }
 }
 
 /**
- * Eagerly starts Firebase App + Firestore IndexedDB cache initialization at boot
- * so it overlaps with React's initial render instead of waiting for useEffect.
+ * Eagerly initializes the Firebase singleton & persistent IndexedDB cache before
+ * React renders so connection setup overlaps with initial UI mount.
  */
 export function warmUpFirebase(): void {
-  const { config, source } = getActiveFirebaseConfig();
-  if (!config || source === 'none') return;
-  void ensureFirebaseApp(config).catch(() => null);
-}
-
-export async function disconnectFirebaseClient(): Promise<void> {
-  clearAllPendingDebouncedWrites();
-  activeDb = null;
-  activeAuth = null;
-  activeConfigKey = null;
-  activeInitPromise = null;
-  activeInitKey = null;
-  if (activeApp) {
-    try {
-      await deleteApp(activeApp);
-    } catch {
-      // Ignore cleanup errors
-    }
-    activeApp = null;
-  }
-  const existing = getApps().find((a) => a.name === FIREBASE_APP_NAME);
-  if (existing) {
-    try {
-      await deleteApp(existing);
-    } catch {
-      // Ignore
-    }
+  try {
+    getFirebaseServices();
+  } catch {
+    // Non-fatal: app boots cleanly from localStorage if Firebase init fails
   }
 }
 
-// Track optimistic local state & in-flight writes per month so own-write echoes don't trigger redundant full rebuilds
-const optimisticMonthSignatures = new Map<string, string>();
+// ============================================================================
+// Write Error Reporting & Optimistic Echo Tracking
+// ============================================================================
+
+let writeErrorHandler: ((message: string) => void) | null = null;
+
+export function setFirebaseWriteErrorHandler(
+  handler: ((message: string) => void) | null
+): void {
+  writeErrorHandler = handler;
+}
+
+function reportWriteError(err: unknown): void {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || 'Sync write failed');
+  writeErrorHandler?.(code ? `${code}: ${msg}` : msg);
+}
+
+const optimisticSignatureByMonth = new Map<string, string>();
 const inFlightWriteCountByMonth = new Map<string, number>();
 
-function monthSignature(month: MonthRecord): string {
-  return JSON.stringify(month);
-}
-
 export function registerOptimisticMonth(month: MonthRecord): void {
-  optimisticMonthSignatures.set(month.monthId, monthSignature(month));
+  optimisticSignatureByMonth.set(month.monthId, monthContentSignature(month));
 }
 
 function beginMonthWrite(monthId: string): void {
@@ -833,381 +904,594 @@ function endMonthWrite(monthId: string): void {
   }
 }
 
-function parseMonthDoc(docId: string, data: Partial<MonthRecord>): MonthRecord | null {
-  if (!data || !data.outgoingActual || !data.members) return null;
-  const monthId = data.monthId || docId;
-  const base: MonthRecord = {
-    monthId,
-    labelTH: data.labelTH || docId,
-    labelEN: data.labelEN || docId,
-    outgoingActual: data.outgoingActual,
-    outgoingPaid: data.outgoingPaid || {
-      rent: false,
-      water: false,
-      electricity: false,
-      internet: false,
-    },
-    ...(data.outgoingDueDates ? { outgoingDueDates: { ...data.outgoingDueDates } } : {}),
-    members: data.members,
-  };
-  return base;
+// ============================================================================
+// Real-Time Firestore Subscriptions (Single Source of Truth)
+// ============================================================================
+
+export interface FirebaseSubscriptionCallbacks {
+  localMonthsFallback: MonthRecord[];
+  onMonthsUpdate: (months: MonthRecord[]) => void;
+  onSyncStateChange: (state: SyncState) => void;
+  onAuthUserChange: (user: AuthUserProfile | null) => void;
+  onConfigUpdate: (config: {
+    adminEmails: string[];
+    roommates: RoommateProfile[];
+    dueDateDefaults: DueDateDefaults;
+    loadedFromCloud: boolean;
+  }) => void;
+  onRemoteUpdate?: () => void;
 }
 
-export async function connectFirebaseAndSubscribe(
-  config: FirebaseConfigValues,
-  source: 'env' | 'localStorage' | 'default',
-  localMonthsFallback: MonthRecord[],
-  onMonthsUpdate: (months: MonthRecord[]) => void,
-  onSyncStateChange: (state: SyncState) => void,
-  onAuthUserChange: (user: AuthUserProfile | null) => void,
-  onAdminEmailsUpdate: (emails: string[], loadedFromCloud: boolean) => void,
-  onRoommatesUpdate: (roommates: RoommateProfile[]) => void,
-  onDueDateDefaultsUpdate?: (defaults: DueDateDefaults) => void
-): Promise<Unsubscribe | null> {
-  const mySeq = ++connectSeq;
-  onSyncStateChange({ mode: 'connecting', source });
+export function subscribeToFirebaseSync(
+  callbacks: FirebaseSubscriptionCallbacks
+): Unsubscribe {
+  const { config, source } = getActiveFirebaseConfig();
+  if (!config || source === 'none') {
+    callbacks.onSyncStateChange({
+      mode: 'local',
+      source: 'none',
+      fromCache: true,
+      isSyncing: false,
+    });
+    callbacks.onAuthUserChange(null);
+    callbacks.onConfigUpdate({
+      adminEmails: loadLocalAdminEmails(),
+      roommates: loadLocalRoommates(),
+      dueDateDefaults: loadLocalDueDateDefaults(),
+      loadedFromCloud: true,
+    });
+    return () => {};
+  }
 
+  callbacks.onSyncStateChange({
+    mode: 'connecting',
+    source,
+    fromCache: true,
+    isSyncing: false,
+  });
+
+  let db: Firestore;
+  let auth: Auth | null;
   try {
-    const { db, auth } = await ensureFirebaseApp(config);
-    if (mySeq !== connectSeq) return null;
-
-    let markedLive = false;
-    const markLiveOnce = () => {
-      if (!markedLive) {
-        markedLive = true;
-        onSyncStateChange({ mode: 'live', source });
-      }
-    };
-
-    // 1. Attach Firestore months listener FIRST so it opens the sync stream immediately
-    const monthsCol = collection(db, 'months');
-    let hasAttemptedInitialSeed = false;
-    let hasReceivedInitialMonths = false;
-    let hasVerifiedServerCoreMonths = false;
-    const monthsById = new Map<string, MonthRecord>();
-    const emittedSignatureById = new Map<string, string>();
-    const seedById = new Map<string, MonthRecord>();
-    for (const m of localMonthsFallback) {
-      monthsById.set(m.monthId, m);
-      emittedSignatureById.set(m.monthId, monthSignature(m));
+    const services = getFirebaseServices();
+    if (!services) {
+      callbacks.onSyncStateChange({
+        mode: 'local',
+        source: 'none',
+        fromCache: true,
+        isSyncing: false,
+      });
+      callbacks.onAuthUserChange(null);
+      return () => {};
     }
+    db = services.db;
+    auth = services.auth;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to initialize Firebase';
+    callbacks.onSyncStateChange({ mode: 'error', source, errorMessage: message });
+    callbacks.onAuthUserChange(null);
+    return () => {};
+  }
 
-    const getSeedMonthById = (id: string): MonthRecord | undefined => {
-      if (seedById.size === 0) {
-        for (const sm of cloneSeedMonths()) {
-          seedById.set(sm.monthId, sm);
+  let lastFromCache = true;
+  let lastHasPendingWrites = false;
+  let lastSyncedAt: number | undefined;
+  let hasEverReachedServer = false;
+  let hadPermissionError = false;
+  let hasRetriedAfterAuth = false;
+  let disposed = false;
+  let diagnosticTimerId: number | null = null;
+  let fallbackTimerId: number | null = null;
+  let probeAbortController: AbortController | null = null;
+  let activeSubUnsub: Unsubscribe | null = null;
+
+  const clearDiagnosticTimers = () => {
+    if (diagnosticTimerId !== null) {
+      window.clearTimeout(diagnosticTimerId);
+      diagnosticTimerId = null;
+    }
+    if (fallbackTimerId !== null) {
+      window.clearTimeout(fallbackTimerId);
+      fallbackTimerId = null;
+    }
+    if (probeAbortController) {
+      probeAbortController.abort();
+      probeAbortController = null;
+    }
+  };
+
+  const emitSyncState = (fromCache: boolean, hasPendingWrites: boolean) => {
+    if (disposed) return;
+    if (!fromCache) {
+      hasEverReachedServer = true;
+      clearDiagnosticTimers();
+      if (!hasPendingWrites) {
+        lastSyncedAt = Date.now();
+      }
+    }
+    lastFromCache = fromCache;
+    lastHasPendingWrites = hasPendingWrites;
+    callbacks.onSyncStateChange({
+      mode: hasEverReachedServer || !fromCache ? 'live' : 'connecting',
+      source,
+      fromCache,
+      isSyncing: hasPendingWrites,
+      lastSyncedAt,
+    });
+  };
+
+  // 1. Live subscription to `months/{monthId}`
+  const monthsById = new Map<string, MonthRecord>();
+  const emittedSigById = new Map<string, string>();
+  for (const m of callbacks.localMonthsFallback) {
+    monthsById.set(m.monthId, m);
+    emittedSigById.set(m.monthId, monthContentSignature(m));
+  }
+
+  let hasReceivedFirstMonthsSnapshot = false;
+
+  const unsubMonths = onSnapshot(
+    collection(db, MONTHS_COLLECTION),
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      const { fromCache, hasPendingWrites } = snapshot.metadata;
+      emitSyncState(fromCache, hasPendingWrites);
+
+      if (snapshot.empty) {
+        return;
+      }
+
+      const defaults = loadLocalDueDateDefaults();
+      const isInitial = !hasReceivedFirstMonthsSnapshot;
+      const changes = isInitial ? null : snapshot.docChanges();
+      const entries = isInitial
+        ? snapshot.docs.map((docSnap) => ({ type: 'added' as const, doc: docSnap }))
+        : (changes ?? []).map((change) => ({ type: change.type, doc: change.doc }));
+
+      // Metadata-only snapshot (no data changes) -> exit immediately
+      if (!isInitial && entries.length === 0) {
+        return;
+      }
+
+      let didAnyMonthChange = false;
+      let hasGenuineRemoteChange = false;
+      const initialDocIds = isInitial ? new Set<string>() : null;
+
+      for (const entry of entries) {
+        const docSnap = entry.doc;
+        const rawData = docSnap.data() as Partial<MonthRecord>;
+        const monthId = rawData?.monthId || docSnap.id;
+
+        if (entry.type === 'removed') {
+          if (!isCoreMonthId(monthId) && monthsById.has(monthId)) {
+            monthsById.delete(monthId);
+            emittedSigById.delete(monthId);
+            optimisticSignatureByMonth.delete(monthId);
+            didAnyMonthChange = true;
+            if (!isInitial && !fromCache && !hasPendingWrites) {
+              hasGenuineRemoteChange = true;
+            }
+          }
+          continue;
+        }
+
+        if (initialDocIds) {
+          initialDocIds.add(monthId);
+        }
+
+        // Preserve queued optimistic typing edits until their debounced patch flushes
+        const pendingPatch = pendingDebouncedPatches.get(monthId);
+        if (pendingPatch) {
+          const pendingSig = monthContentSignature(pendingPatch.fallbackMonth);
+          monthsById.set(monthId, pendingPatch.fallbackMonth);
+          emittedSigById.set(monthId, pendingSig);
+          continue;
+        }
+
+        const parsed = parseMonthDoc(docSnap.id, rawData, defaults);
+        if (!parsed) continue;
+
+        const sig = monthContentSignature(parsed);
+
+        // Own local-write echo: keep internal map aligned silently without redundant React render
+        if (
+          !isInitial &&
+          (hasPendingWrites || (inFlightWriteCountByMonth.get(monthId) ?? 0) > 0) &&
+          optimisticSignatureByMonth.get(monthId) === sig
+        ) {
+          monthsById.set(monthId, parsed);
+          emittedSigById.set(monthId, sig);
+          continue;
+        }
+
+        if (emittedSigById.get(monthId) !== sig) {
+          const matchesOwnOptimistic = optimisticSignatureByMonth.get(monthId) === sig;
+          monthsById.set(monthId, parsed);
+          emittedSigById.set(monthId, sig);
+          didAnyMonthChange = true;
+          if (!isInitial && !fromCache && !hasPendingWrites && !matchesOwnOptimistic) {
+            hasGenuineRemoteChange = true;
+          }
         }
       }
-      return seedById.get(id);
-    };
 
-    const unsubMonths = onSnapshot(
-      monthsCol,
-      (snapshot) => {
-        markLiveOnce();
-
-        if (snapshot.empty) {
-          // Wait for server confirmation before seeding so cold IndexedDB cache never overwrites cloud data
-          if (!snapshot.metadata.fromCache && !hasAttemptedInitialSeed) {
-            hasAttemptedInitialSeed = true;
-            hasVerifiedServerCoreMonths = true;
-            const { merged } = mergeWithCoreMonths(localMonthsFallback);
-            const { updated } = ensureMonthDueDates(merged, loadLocalDueDateDefaults());
-            void pushAllMonthsToFirebase(updated);
-          }
-          return;
-        }
-
-        const defaults = loadLocalDueDateDefaults();
-        const isInitial = !hasReceivedInitialMonths;
-        let didAnyMonthChange = false;
-        const shouldVerifyServerCore =
-          !snapshot.metadata.fromCache && !hasVerifiedServerCoreMonths;
-        const presentDocIds =
-          isInitial || shouldVerifyServerCore
-            ? new Set<string>(snapshot.docs.map((d) => d.id))
-            : null;
-
-        const changes = isInitial ? null : snapshot.docChanges();
-        const docsToProcess = isInitial
-          ? snapshot.docs.map((docSnap) => ({ type: 'added' as const, doc: docSnap }))
-          : (changes ?? []).map((change) => ({ type: change.type, doc: change.doc }));
-
-        for (const entry of docsToProcess) {
-          const docSnap = entry.doc;
-          const rawData = docSnap.data() as Partial<MonthRecord>;
-          const monthId = rawData?.monthId || docSnap.id;
-
-          if (entry.type === 'removed') {
-            if (!isCoreMonthId(monthId) && monthsById.has(monthId)) {
-              monthsById.delete(monthId);
-              emittedSignatureById.delete(monthId);
-              optimisticMonthSignatures.delete(monthId);
-              didAnyMonthChange = true;
-            }
-            continue;
-          }
-
-          if (presentDocIds) {
-            presentDocIds.add(monthId);
-          }
-
-          // Preserve optimistic local state if a debounced patch is queued for this month
-          const pendingPatch = pendingDebouncedPatches.get(monthId);
-          if (pendingPatch) {
-            const pendingSig = monthSignature(pendingPatch.fallbackMonth);
-            monthsById.set(monthId, pendingPatch.fallbackMonth);
-            emittedSignatureById.set(monthId, pendingSig);
-            continue;
-          }
-
-          const parsed = parseMonthDoc(docSnap.id, rawData);
-          if (!parsed) continue;
-
-          const missingDue =
-            !parsed.outgoingDueDates ||
-            parsed.outgoingDueDates.rent === undefined ||
-            parsed.outgoingDueDates.water === undefined ||
-            parsed.outgoingDueDates.electricity === undefined ||
-            parsed.outgoingDueDates.internet === undefined ||
-            Object.values(parsed.members).some((mem) => mem.dueDate === undefined);
-
-          const normalized = missingDue
-            ? applyDueDateDefaultsToMonth(parsed, defaults, { overwriteExisting: false })
-            : parsed;
-
-          const sig = monthSignature(normalized);
-
-          // If this is our own local write echo matching optimistic state, update internal map silently without re-rendering React
-          if (
-            !isInitial &&
-            (snapshot.metadata.hasPendingWrites ||
-              (inFlightWriteCountByMonth.get(monthId) ?? 0) > 0) &&
-            optimisticMonthSignatures.get(monthId) === sig
-          ) {
-            monthsById.set(monthId, normalized);
-            emittedSignatureById.set(monthId, sig);
-            continue;
-          }
-
-          if (emittedSignatureById.get(monthId) !== sig) {
-            monthsById.set(monthId, normalized);
-            emittedSignatureById.set(monthId, sig);
+      // On initial snapshot, prune deleted non-core months and guarantee core Feb–Nov stay readable in memory
+      if (isInitial && initialDocIds) {
+        for (const existingId of Array.from(monthsById.keys())) {
+          if (!initialDocIds.has(existingId) && !isCoreMonthId(existingId)) {
+            monthsById.delete(existingId);
+            emittedSigById.delete(existingId);
             didAnyMonthChange = true;
           }
         }
-
-        // On initial snapshot, prune stale local-only docs that no longer exist in Firestore (except core months)
-        if (isInitial && presentDocIds) {
-          for (const existingId of Array.from(monthsById.keys())) {
-            if (!presentDocIds.has(existingId) && !isCoreMonthId(existingId)) {
-              monthsById.delete(existingId);
-              emittedSignatureById.delete(existingId);
-              didAnyMonthChange = true;
-            }
-          }
-        }
-
-        // Ensure core months (Feb-Nov) always exist without cloning unless missing
-        const missingCoreMonths: MonthRecord[] = [];
-        for (const coreId of getCoreMonthIds()) {
-          const missingLocally = !monthsById.has(coreId);
-          const missingOnServer = shouldVerifyServerCore && presentDocIds && !presentDocIds.has(coreId);
-          if (missingLocally || missingOnServer) {
-            const existing = monthsById.get(coreId);
-            const coreRec = existing ?? getSeedMonthById(coreId);
-            if (coreRec) {
-              const withDue = applyDueDateDefaultsToMonth(coreRec, defaults, {
-                overwriteExisting: false,
-              });
-              const sig = monthSignature(withDue);
-              if (emittedSignatureById.get(coreId) !== sig) {
-                monthsById.set(coreId, withDue);
-                emittedSignatureById.set(coreId, sig);
-                didAnyMonthChange = true;
-              }
-              if (missingOnServer) {
-                missingCoreMonths.push(withDue);
-              }
-            }
-          }
-        }
-
-        hasReceivedInitialMonths = true;
-
-        // One-time cloud rent normalization (only runs if migration flag not yet set)
-        const needsCloudRentMigration = !hasMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
-        let rentChangedMonths: MonthRecord[] = [];
-        if (needsCloudRentMigration) {
-          for (const [id, m] of monthsById.entries()) {
-            if (m.outgoingActual.rent !== FIXED_OUTGOING_RENT) {
-              const fixed: MonthRecord = {
-                ...m,
-                outgoingActual: {
-                  ...m.outgoingActual,
-                  rent: FIXED_OUTGOING_RENT,
-                },
-              };
-              monthsById.set(id, fixed);
-              emittedSignatureById.set(id, monthSignature(fixed));
-              rentChangedMonths.push(fixed);
-              didAnyMonthChange = true;
-            }
-          }
-        }
-
-        if (!snapshot.metadata.fromCache) {
-          hasVerifiedServerCoreMonths = true;
-          const toPushMap = new Map<string, MonthRecord>();
-          if (!hasAttemptedInitialSeed) {
-            for (const m of missingCoreMonths) {
-              toPushMap.set(m.monthId, m);
-            }
-          }
-          if (needsCloudRentMigration) {
-            for (const m of rentChangedMonths) {
-              toPushMap.set(m.monthId, m);
-            }
-          }
-
-          if (toPushMap.size > 0) {
-            hasAttemptedInitialSeed = true;
-            void pushAllMonthsToFirebase(Array.from(toPushMap.values())).then((ok) => {
-              if (ok && needsCloudRentMigration) {
-                setMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
-              }
+        for (const [coreId, coreSeed] of getSeedMonthsMap().entries()) {
+          if (!monthsById.has(coreId)) {
+            const withDue = applyDueDateDefaultsToMonth(coreSeed, defaults, {
+              overwriteExisting: false,
             });
-          } else if (needsCloudRentMigration) {
-            setMigratedFlag(LS_KEYS.RENT_MIGRATED_CLOUD);
+            monthsById.set(coreId, withDue);
+            emittedSigById.set(coreId, monthContentSignature(withDue));
+            didAnyMonthChange = true;
           }
         }
+      }
 
-        if (didAnyMonthChange && monthsById.size > 0) {
-          const finalMonths = sortMonthsAsc(Array.from(monthsById.values()));
-          scheduleSaveLocalMonths(finalMonths);
-          onMonthsUpdate(finalMonths);
+      hasReceivedFirstMonthsSnapshot = true;
+
+      if (didAnyMonthChange && monthsById.size > 0) {
+        const sorted = sortMonthsAsc(Array.from(monthsById.values()));
+        scheduleSaveLocalMonths(sorted);
+        callbacks.onMonthsUpdate(sorted);
+        if (hasGenuineRemoteChange) {
+          callbacks.onRemoteUpdate?.();
         }
-      },
-      (error) => {
-        onSyncStateChange({
-          mode: 'error',
-          source,
-          errorMessage: error?.message || 'Firestore connection error',
+      }
+    },
+    (error) => {
+      if (
+        error?.code === 'permission-denied' ||
+        /permission/i.test(error?.message || '')
+      ) {
+        hadPermissionError = true;
+      }
+      callbacks.onSyncStateChange({
+        mode: 'error',
+        source,
+        errorMessage: error?.message || 'Firestore connection error',
+        fromCache: lastFromCache,
+        isSyncing: lastHasPendingWrites,
+        lastSyncedAt,
+      });
+    }
+  );
+
+  // 2. Live subscription to consolidated `config/app`
+  let lastConfigSig = '';
+
+  const unsubConfig = onSnapshot(
+    doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID),
+    { includeMetadataChanges: true },
+    (docSnap) => {
+      if (!docSnap.metadata.fromCache) {
+        emitSyncState(false, lastHasPendingWrites);
+      }
+
+      if (!docSnap.exists()) {
+        callbacks.onConfigUpdate({
+          adminEmails: loadLocalAdminEmails(),
+          roommates: loadLocalRoommates(),
+          dueDateDefaults: loadLocalDueDateDefaults(),
+          loadedFromCloud: true,
         });
+        return;
       }
-    );
 
-    // 2. Subscribe to settings/config for Authorized Admin Email(s), Roommates Roster & Due Date Defaults
-    let lastSettingsSig = '';
-    const settingsDocRef = doc(db, 'settings', 'config');
-    const unsubSettings = onSnapshot(
-      settingsDocRef,
-      (docSnap) => {
-        markLiveOnce();
-        if (docSnap.exists()) {
-          const data = docSnap.data() as {
-            adminEmails?: unknown;
-            roommates?: unknown;
-            dueDateDefaults?: unknown;
-          };
-          const sig = JSON.stringify({
-            adminEmails: data?.adminEmails ?? null,
-            roommates: data?.roommates ?? null,
-            dueDateDefaults: data?.dueDateDefaults ?? null,
-          });
-          if (sig === lastSettingsSig) return;
-          lastSettingsSig = sig;
+      const data = docSnap.data() as Partial<AppConfigDoc>;
+      const adminEmails =
+        Array.isArray(data.adminEmails) && data.adminEmails.length > 0
+          ? normalizeEmailList(data.adminEmails.map(String))
+          : [...DEFAULT_ADMIN_EMAILS];
+      const cloudRoommates = normalizeRoommatesList(data.roommates);
+      const roommates =
+        cloudRoommates.length > 0 ? cloudRoommates : loadLocalRoommates();
+      const dueDateDefaults = data.dueDateDefaults
+        ? normalizeDueDateDefaults(data.dueDateDefaults)
+        : loadLocalDueDateDefaults();
 
-          const list = Array.isArray(data?.adminEmails)
-            ? normalizeEmailList(data.adminEmails.map(String))
-            : [];
-          saveLocalAdminEmails(list);
-          onAdminEmailsUpdate(list, true);
+      const sig = JSON.stringify({
+        adminEmails,
+        roommates,
+        dueDateDefaults,
+      });
+      if (sig === lastConfigSig) return;
 
-          const cloudRoommates = normalizeRoommatesList(data?.roommates);
-          if (cloudRoommates.length > 0) {
-            saveLocalRoommates(cloudRoommates);
-            onRoommatesUpdate(cloudRoommates);
-          }
+      const isRemoteConfigUpdate =
+        lastConfigSig !== '' &&
+        !docSnap.metadata.fromCache &&
+        !docSnap.metadata.hasPendingWrites;
+      lastConfigSig = sig;
 
-          if (data?.dueDateDefaults) {
-            const normalizedDefaults = normalizeDueDateDefaults(data.dueDateDefaults);
-            saveLocalDueDateDefaults(normalizedDefaults);
-            onDueDateDefaultsUpdate?.(normalizedDefaults);
-          }
-        } else {
-          onAdminEmailsUpdate(loadLocalAdminEmails(), true);
-        }
-      },
-      () => {
-        onAdminEmailsUpdate(loadLocalAdminEmails(), true);
+      saveLocalAdminEmails(adminEmails);
+      saveLocalRoommates(roommates);
+      saveLocalDueDateDefaults(dueDateDefaults);
+
+      callbacks.onConfigUpdate({
+        adminEmails,
+        roommates,
+        dueDateDefaults,
+        loadedFromCloud: true,
+      });
+
+      if (isRemoteConfigUpdate) {
+        callbacks.onRemoteUpdate?.();
       }
-    );
+    },
+    () => {
+      callbacks.onConfigUpdate({
+        adminEmails: loadLocalAdminEmails(),
+        roommates: loadLocalRoommates(),
+        dueDateDefaults: loadLocalDueDateDefaults(),
+        loadedFromCloud: true,
+      });
+    }
+  );
 
-    // 3. Subscribe to Firebase Auth state AFTER Firestore listeners (no slow getRedirectResult iframe load)
-    let unsubAuth: Unsubscribe | null = null;
-    if (auth) {
-      try {
-        unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
-          if (firebaseUser && firebaseUser.email) {
-            onAuthUserChange({
-              uid: firebaseUser.uid,
-              email: firebaseUser.email.toLowerCase(),
-              displayName:
-                firebaseUser.displayName || firebaseUser.email.split('@')[0] || 'User',
-              photoURL: sanitizePhotoUrl(firebaseUser.photoURL),
-            });
-          } else {
-            onAuthUserChange(null);
-          }
-        });
-      } catch {
-        onAuthUserChange(null);
-      }
-    } else {
-      onAuthUserChange(null);
+  // Run a lightweight diagnostic probe ONLY if Firestore hasn't reached the server within 2.5s.
+  // Healthy connections reach the server in <500ms and cancel this timer before it ever fires.
+  const runConnectionDiagnostic = async () => {
+    if (disposed || hasEverReachedServer) return;
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      callbacks.onSyncStateChange({
+        mode: 'error',
+        source,
+        errorMessage: 'Offline — working from local cache',
+        fromCache: true,
+        isSyncing: lastHasPendingWrites,
+      });
+      return;
     }
 
-    return () => {
-      unsubMonths();
-      unsubSettings();
-      if (unsubAuth) unsubAuth();
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to initialize Firebase';
-    onSyncStateChange({ mode: 'error', source, errorMessage: message });
-    onAuthUserChange(null);
-    return null;
+    const effectiveDbId = normalizeDatabaseId(config.databaseId) ?? '(default)';
+    const probeUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      config.projectId
+    )}/databases/${encodeURIComponent(effectiveDbId)}/documents/${CONFIG_COLLECTION}/${CONFIG_DOC_ID}?key=${encodeURIComponent(
+      config.apiKey
+    )}`;
+
+    probeAbortController = new AbortController();
+    const abortTimeout = window.setTimeout(() => probeAbortController?.abort(), 7000);
+
+    try {
+      const headers: Record<string, string> = {};
+      if (auth?.currentUser) {
+        try {
+          const token = await auth.currentUser.getIdToken();
+          if (token) headers.Authorization = `Bearer ${token}`;
+        } catch {
+          // Proceed unauthenticated
+        }
+      }
+
+      const res = await fetch(probeUrl, {
+        method: 'GET',
+        headers,
+        signal: probeAbortController.signal,
+      });
+
+      if (disposed || hasEverReachedServer) return;
+
+      let errMsg = '';
+      if (!res.ok) {
+        try {
+          const body = (await res.json()) as {
+            error?: { message?: string; status?: string };
+          };
+          errMsg = body?.error?.message || body?.error?.status || `HTTP ${res.status}`;
+        } catch {
+          errMsg = `HTTP ${res.status}`;
+        }
+      }
+
+      if (res.status === 404 && /database .* does not exist/i.test(errMsg)) {
+        callbacks.onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage: `Firestore database "${effectiveDbId}" does not exist in project "${config.projectId}". Create it in Firebase Console or enter your Database ID in Settings.`,
+          fromCache: true,
+          isSyncing: false,
+        });
+        return;
+      }
+
+      if (res.status === 403 && /has not been used|disabled/i.test(errMsg)) {
+        callbacks.onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage: `Cloud Firestore API is not enabled for "${config.projectId}". Enable Firestore in Firebase Console.`,
+          fromCache: true,
+          isSyncing: false,
+        });
+        return;
+      }
+
+      if (res.status === 403) {
+        hadPermissionError = true;
+        callbacks.onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage:
+            'Firestore permission denied — check Security Rules in Firebase Console or sign in with Google.',
+          fromCache: true,
+          isSyncing: false,
+        });
+        return;
+      }
+
+      if (res.status === 400) {
+        callbacks.onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage: `Invalid Firebase config (${errMsg || 'check apiKey & projectId in Settings'}).`,
+          fromCache: true,
+          isSyncing: false,
+        });
+        return;
+      }
+
+      // HTTP 200 or 404 "Document not found" confirms the database EXISTS & is reachable!
+      // Nudge the SDK stream with a 4s-bounded getDocFromServer; if WebChannel is blocked
+      // by proxy/iframe, automatically retry once using forced long-polling.
+      let nudgeTimer: number | null = null;
+      try {
+        await Promise.race([
+          getDocFromServer(doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID)),
+          new Promise<never>((_, reject) => {
+            nudgeTimer = window.setTimeout(() => reject(new Error('nudge-timeout')), 4000);
+          }),
+        ]);
+        if (!disposed) {
+          emitSyncState(false, lastHasPendingWrites);
+        }
+        return;
+      } catch {
+        // Fall through to forced long-polling recovery if not already tried
+      } finally {
+        if (nudgeTimer !== null) window.clearTimeout(nudgeTimer);
+      }
+
+      if (disposed || hasEverReachedServer) return;
+
+      if (!useForcedLongPolling) {
+        // Unsubscribe current listeners & detach activeSubscriptionTeardown before resetting
+        // so this outer subscription stays undisposed and hands off cleanly to long-polling.
+        if (activeSubscriptionTeardown === teardown) {
+          activeSubscriptionTeardown = null;
+        }
+        unsubMonths();
+        unsubConfig();
+        if (unsubAuth) {
+          unsubAuth();
+          unsubAuth = null;
+        }
+        await resetFirebaseClient({ forceLongPolling: true });
+        if (!disposed) {
+          activeSubUnsub = subscribeToFirebaseSync(callbacks);
+        }
+        return;
+      }
+
+      callbacks.onSyncStateChange({
+        mode: 'error',
+        source,
+        errorMessage:
+          'Firestore real-time stream timed out — check network/ad-blocker or tap Sync Now.',
+        fromCache: true,
+        isSyncing: false,
+      });
+    } catch {
+      if (disposed || hasEverReachedServer) return;
+      // Network/CORS failure on probe: give SDK a brief grace period, then surface offline/unreachable
+      fallbackTimerId = window.setTimeout(() => {
+        if (disposed || hasEverReachedServer) return;
+        callbacks.onSyncStateChange({
+          mode: 'error',
+          source,
+          errorMessage:
+            'Cannot reach Firestore servers — check internet connection or firebaseConfig in Settings.',
+          fromCache: true,
+          isSyncing: false,
+        });
+      }, 4500);
+    } finally {
+      window.clearTimeout(abortTimeout);
+      probeAbortController = null;
+    }
+  };
+
+  diagnosticTimerId = window.setTimeout(() => {
+    void runConnectionDiagnostic();
+  }, 2500);
+
+  // 3. Firebase Auth state listener (runs alongside Firestore without blocking UI)
+  let unsubAuth: Unsubscribe | null = null;
+  if (auth) {
+    try {
+      unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
+        if (firebaseUser && firebaseUser.email) {
+          callbacks.onAuthUserChange({
+            uid: firebaseUser.uid,
+            email: firebaseUser.email.toLowerCase(),
+            displayName:
+              firebaseUser.displayName || firebaseUser.email.split('@')[0] || 'User',
+            photoURL: sanitizePhotoUrl(firebaseUser.photoURL),
+          });
+          // If Firestore initially failed with permission-denied before Auth restored,
+          // automatically re-attach live listeners now that we have a valid Auth token.
+          if (hadPermissionError && !hasRetriedAfterAuth && !disposed) {
+            hasRetriedAfterAuth = true;
+            hadPermissionError = false;
+            clearDiagnosticTimers();
+            if (activeSubscriptionTeardown === teardown) {
+              activeSubscriptionTeardown = null;
+            }
+            unsubMonths();
+            unsubConfig();
+            if (unsubAuth) {
+              unsubAuth();
+              unsubAuth = null;
+            }
+            activeSubUnsub = subscribeToFirebaseSync(callbacks);
+          }
+        } else {
+          callbacks.onAuthUserChange(null);
+        }
+      });
+    } catch {
+      callbacks.onAuthUserChange(null);
+    }
+  } else {
+    callbacks.onAuthUserChange(null);
   }
+
+  const teardown = () => {
+    if (disposed) return;
+    disposed = true;
+    clearDiagnosticTimers();
+    unsubMonths();
+    unsubConfig();
+    if (unsubAuth) unsubAuth();
+    if (activeSubUnsub) {
+      activeSubUnsub();
+      activeSubUnsub = null;
+    }
+    if (activeSubscriptionTeardown === teardown) {
+      activeSubscriptionTeardown = null;
+    }
+  };
+
+  activeSubscriptionTeardown = teardown;
+  return teardown;
 }
+
+// ============================================================================
+// Firebase Auth Actions (Google Sign-In Popup)
+// ============================================================================
 
 export async function signInWithGooglePopup(): Promise<{
   user: AuthUserProfile | null;
   errorCode?: string;
   errorMessage?: string;
 }> {
-  let auth = activeAuth;
-
-  // Lazily initialize Firebase Auth if user clicks Sign In before effect finishes
-  if (!auth) {
-    const { config } = getActiveFirebaseConfig();
-    if (!config) {
-      return {
-        user: null,
-        errorCode: 'auth/unavailable',
-        errorMessage: 'Firebase is not configured',
-      };
-    }
-    try {
-      const initialized = await ensureFirebaseApp(config);
-      auth = initialized.auth;
-    } catch (err) {
-      return {
-        user: null,
-        errorCode: 'auth/init-failed',
-        errorMessage: err instanceof Error ? err.message : 'Failed to initialize Firebase Auth',
-      };
-    }
+  let auth: Auth | null = null;
+  try {
+    auth = getFirebaseServices()?.auth ?? null;
+  } catch (err) {
+    return {
+      user: null,
+      errorCode: 'auth/init-failed',
+      errorMessage: err instanceof Error ? err.message : 'Failed to initialize Firebase Auth',
+    };
   }
 
   if (!auth) {
@@ -1252,28 +1536,38 @@ export async function signInWithGooglePopup(): Promise<{
 }
 
 export async function signOutFromGoogle(): Promise<void> {
-  if (!activeAuth) return;
+  if (!singletonAuth) return;
   try {
-    await signOut(activeAuth);
+    await signOut(singletonAuth);
   } catch {
     // Ignore sign-out errors
+  }
+}
+
+// ============================================================================
+// Consolidated `config/app` Writes
+// ============================================================================
+
+async function patchAppConfig(partial: Partial<AppConfigDoc>): Promise<boolean> {
+  try {
+    const services = getFirebaseServices();
+    if (!services) return false;
+    await setDoc(
+      doc(services.db, CONFIG_COLLECTION, CONFIG_DOC_ID),
+      { ...partial, updatedAt: new Date().toISOString() },
+      { merge: true }
+    );
+    return true;
+  } catch (err) {
+    reportWriteError(err);
+    return false;
   }
 }
 
 export async function saveAdminEmailsToFirebase(emails: string[]): Promise<boolean> {
   const clean = normalizeEmailList(emails);
   saveLocalAdminEmails(clean);
-  if (!activeDb) return false;
-  try {
-    await setDoc(
-      doc(activeDb, 'settings', 'config'),
-      { adminEmails: clean, updatedAt: new Date().toISOString() },
-      { merge: true }
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return patchAppConfig({ adminEmails: clean });
 }
 
 export async function saveRoommatesToFirebase(
@@ -1281,17 +1575,7 @@ export async function saveRoommatesToFirebase(
 ): Promise<boolean> {
   const clean = normalizeRoommatesList(roommates);
   saveLocalRoommates(clean);
-  if (!activeDb) return false;
-  try {
-    await setDoc(
-      doc(activeDb, 'settings', 'config'),
-      { roommates: clean, updatedAt: new Date().toISOString() },
-      { merge: true }
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return patchAppConfig({ roommates: clean });
 }
 
 export async function saveDueDateDefaultsToFirebase(
@@ -1299,18 +1583,12 @@ export async function saveDueDateDefaultsToFirebase(
 ): Promise<boolean> {
   const clean = normalizeDueDateDefaults(defaults);
   saveLocalDueDateDefaults(clean);
-  if (!activeDb) return false;
-  try {
-    await setDoc(
-      doc(activeDb, 'settings', 'config'),
-      { dueDateDefaults: clean, updatedAt: new Date().toISOString() },
-      { merge: true }
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return patchAppConfig({ dueDateDefaults: clean });
 }
+
+// ============================================================================
+// Targeted Field-Level `months/{monthId}` Writes + Coalesced 250ms Debounce
+// ============================================================================
 
 export interface MonthFieldPatch {
   path: string[];
@@ -1350,20 +1628,30 @@ async function executeFieldPatches(
   patches: MonthFieldPatch[],
   fallbackMonth: MonthRecord
 ): Promise<boolean> {
-  if (!activeDb) return false;
   registerOptimisticMonth(fallbackMonth);
   if (patches.length === 0) {
     return saveMonthToFirebase(fallbackMonth);
   }
 
+  let db: Firestore;
+  try {
+    const services = getFirebaseServices();
+    if (!services) return false;
+    db = services.db;
+  } catch (err) {
+    reportWriteError(err);
+    return false;
+  }
+
   beginMonthWrite(monthId);
-  const docRef = doc(activeDb, 'months', monthId);
+  const docRef = doc(db, MONTHS_COLLECTION, monthId);
   try {
     const [first, ...rest] = patches;
     const moreArgs: unknown[] = [];
     for (const p of rest) {
       moreArgs.push(new FieldPath(...p.path), p.value);
     }
+    moreArgs.push(new FieldPath('updatedAt'), new Date().toISOString());
     await updateDoc(docRef, new FieldPath(...first.path), first.value, ...moreArgs);
     return true;
   } catch (err: unknown) {
@@ -1371,25 +1659,23 @@ async function executeFieldPatches(
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as { code?: unknown }).code || '')
         : '';
-    // If document doesn't exist yet on Firestore, create it cleanly with setDoc
-    if (code === 'not-found') {
-      try {
-        await setDoc(docRef, fallbackMonth);
-        return true;
-      } catch {
-        return false;
-      }
+    if (code === 'permission-denied' || code === 'unauthenticated') {
+      reportWriteError(err);
+      return false;
     }
-    return false;
+    // Fall back cleanly to normalized setDoc merge if doc does not exist yet
+    try {
+      await setDoc(docRef, normalizeMonthForFirestore(fallbackMonth), { merge: true });
+      return true;
+    } catch (fallbackErr) {
+      reportWriteError(fallbackErr);
+      return false;
+    }
   } finally {
     endMonthWrite(monthId);
   }
 }
 
-/**
- * Immediately sends a tiny targeted field-level updateDoc delta (instead of uploading the full MonthRecord).
- * Automatically merges any queued debounced patches for the same month so nothing is lost.
- */
 export async function patchMonthFieldsInFirebase(
   monthId: string,
   patches: MonthFieldPatch[],
@@ -1408,15 +1694,11 @@ export async function patchMonthFieldsInFirebase(
   return executeFieldPatches(monthId, Array.from(merged.values()), fallbackMonth);
 }
 
-/**
- * Coalesces rapid typing / amount edits into a single small updateDoc call after delayMs.
- * Automatically flushed immediately on input blur, tab hide, or page unload.
- */
 export function patchMonthFieldsDebounced(
   monthId: string,
   patches: MonthFieldPatch[],
   fallbackMonth: MonthRecord,
-  delayMs = 200
+  delayMs = 250
 ): void {
   registerOptimisticMonth(fallbackMonth);
   const existing = pendingDebouncedPatches.get(monthId);
@@ -1445,9 +1727,6 @@ export function patchMonthFieldsDebounced(
   });
 }
 
-/**
- * Immediately dispatches any queued debounced writes (for one month or all months).
- */
 export function flushPendingMonthWrites(monthId?: string): void {
   if (monthId) {
     const queued = clearPendingDebouncedMonth(monthId);
@@ -1475,70 +1754,159 @@ export function flushPendingMonthWrites(monthId?: string): void {
 export async function saveMonthToFirebase(month: MonthRecord): Promise<boolean> {
   clearPendingDebouncedMonth(month.monthId);
   registerOptimisticMonth(month);
-  if (!activeDb) return false;
+  let db: Firestore;
+  try {
+    const services = getFirebaseServices();
+    if (!services) return false;
+    db = services.db;
+  } catch (err) {
+    reportWriteError(err);
+    return false;
+  }
   beginMonthWrite(month.monthId);
   try {
-    await setDoc(doc(activeDb, 'months', month.monthId), month);
+    await setDoc(doc(db, MONTHS_COLLECTION, month.monthId), normalizeMonthForFirestore(month));
     return true;
-  } catch {
+  } catch (err) {
+    reportWriteError(err);
     return false;
   } finally {
     endMonthWrite(month.monthId);
   }
 }
 
-export function saveMonthToFirebaseDebounced(
-  month: MonthRecord,
-  delayMs = 200
-): void {
+export function saveMonthToFirebaseDebounced(month: MonthRecord, delayMs = 250): void {
   patchMonthFieldsDebounced(month.monthId, [], month, delayMs);
 }
 
 export async function deleteMonthFromFirebase(monthId: string): Promise<boolean> {
   if (isCoreMonthId(monthId)) return false;
   clearPendingDebouncedMonth(monthId);
-  optimisticMonthSignatures.delete(monthId);
-  if (!activeDb) return false;
+  optimisticSignatureByMonth.delete(monthId);
+  let db: Firestore;
+  try {
+    const services = getFirebaseServices();
+    if (!services) return false;
+    db = services.db;
+  } catch (err) {
+    reportWriteError(err);
+    return false;
+  }
   beginMonthWrite(monthId);
   try {
-    await deleteDoc(doc(activeDb, 'months', monthId));
+    await deleteDoc(doc(db, MONTHS_COLLECTION, monthId));
     return true;
-  } catch {
+  } catch (err) {
+    reportWriteError(err);
     return false;
   } finally {
     endMonthWrite(monthId);
   }
 }
 
-export async function pushAllMonthsToFirebase(months: MonthRecord[]): Promise<boolean> {
-  clearAllPendingDebouncedWrites();
-  if (!activeDb) return false;
+// ============================================================================
+// Explicit Bulk Operations (writeBatch Only for Seed / Bulk Actions)
+// ============================================================================
+
+export async function seedInitialMonthsToFirebase(
+  months: MonthRecord[],
+  options?: { silent?: boolean }
+): Promise<boolean> {
+  const defaults = loadLocalDueDateDefaults();
+  const byId = new Map<string, MonthRecord>();
+  for (const [id, core] of getSeedMonthsMap().entries()) {
+    byId.set(id, {
+      ...core,
+      outgoingActual: { ...core.outgoingActual, rent: FIXED_OUTGOING_RENT },
+    });
+  }
   for (const m of months) {
+    byId.set(m.monthId, m);
+  }
+  return pushAllMonthsToFirebase(
+    Array.from(byId.values()).map((m) => normalizeMonthForFirestore(m, defaults)),
+    options
+  );
+}
+
+export async function pushAllMonthsToFirebase(
+  months: MonthRecord[],
+  options?: { silent?: boolean }
+): Promise<boolean> {
+  clearAllPendingDebouncedWrites();
+  let db: Firestore;
+  try {
+    const services = getFirebaseServices();
+    if (!services) return false;
+    db = services.db;
+  } catch (err) {
+    if (!options?.silent) reportWriteError(err);
+    return false;
+  }
+  const defaults = loadLocalDueDateDefaults();
+  const normalizedList = months.map((m) => normalizeMonthForFirestore(m, defaults));
+  for (const m of normalizedList) {
     registerOptimisticMonth(m);
     beginMonthWrite(m.monthId);
   }
   try {
-    const batch = writeBatch(activeDb);
-    for (const month of months) {
-      batch.set(doc(activeDb, 'months', month.monthId), month);
+    const batch = writeBatch(db);
+    for (const month of normalizedList) {
+      batch.set(doc(db, MONTHS_COLLECTION, month.monthId), month);
     }
+    // Also ensure consolidated `config/app` stays synced when pushing all local data
+    batch.set(
+      doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID),
+      {
+        roommates: loadLocalRoommates(),
+        dueDateDefaults: defaults,
+        adminEmails: loadLocalAdminEmails(),
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
     await batch.commit();
     return true;
-  } catch {
+  } catch (err) {
+    if (!options?.silent) reportWriteError(err);
     return false;
   } finally {
-    for (const m of months) {
+    for (const m of normalizedList) {
       endMonthWrite(m.monthId);
     }
   }
 }
 
-// Automatically flush any queued debounced cloud writes & localStorage saves when leaving or hiding tab
+/**
+ * Manual, lightweight sync check triggered only when the user taps "Sync Now"
+ * in Settings: flushes pending debounced edits, ensures network is enabled, and
+ * waits for all pending writes to confirm on the Firestore server.
+ */
+export async function syncPendingWithCloud(): Promise<boolean> {
+  flushPendingMonthWrites();
+  flushScheduledLocalSave();
+  try {
+    const services = getFirebaseServices();
+    if (!services) return false;
+    await enableNetwork(services.db);
+    await waitForPendingWrites(services.db);
+    return true;
+  } catch (err) {
+    reportWriteError(err);
+    return false;
+  }
+}
+
+// ============================================================================
+// Lifecycle Flush Only (No Heavy Forced Server Fetches on Tab Switches)
+// ============================================================================
+
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
     flushPendingMonthWrites();
     flushScheduledLocalSave();
   });
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       flushPendingMonthWrites();
